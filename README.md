@@ -29,9 +29,30 @@ To run the code, follow these steps:
     For example:
 
     ```
-    python main.py assets/newjeans-omg.jpeg assets/les-demoiselles-davignon.jpeg assets/output.jpeg
+    python main.py assets/newjeans-omg.jpeg assets/les-demoiselles-davignon.jpeg result.jpeg
     ```
 
 3. **Check the Output**: Once the script finishes running, you should find the styled image saved at the specified output path.
+
+## Method
+
+`main.py` follows the optimization-based style transfer of Gatys et al. (2016):
+
+- Features come from the convolutional layers of a pre-trained VGG-19 (`torchvision`), with each max-pooling layer replaced by average pooling (kernel 2, stride 2).
+- The output image starts as a copy of the content image and is the only thing optimized (Adam, lr 0.003, 300 iterations).
+- Content loss: mean squared difference of `conv4_1` activations between the output and the content image.
+- Style loss: mean squared difference of Gram matrices of the output and style image at `conv1_1` to `conv5_1`, with per-layer weights 1.0, 0.75, 0.2, 0.2, 0.2.
+- The content image is resized to a shorter side of 512 px; the style image to half its shorter side. The device is CUDA if available, otherwise CPU.
+- The saved image is the optimized tensor converted directly to PIL; the ImageNet normalization applied on load is not undone, so colors may differ from the inputs.
+
+## Files
+
+- `main.py` + `utils.py`: the working script and its image I/O helpers.
+- `main1.py`: an earlier single-file copy of the same code with the helpers inlined (it also imports `matplotlib`, unused). It is not needed to run the project; use `main.py`.
+- `assets/`: example content/style images and outputs.
+
+## Reference
+
+L. A. Gatys, A. S. Ecker, M. Bethge. *A Neural Algorithm of Artistic Style.* arXiv:1508.06576, 2016. https://arxiv.org/abs/1508.06576
 
 Feel free to reach out if you encounter any issues or have any questions!
