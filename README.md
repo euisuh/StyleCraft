@@ -55,4 +55,11 @@ To run the code, follow these steps:
 
 L. A. Gatys, A. S. Ecker, M. Bethge. *A Neural Algorithm of Artistic Style.* arXiv:1508.06576, 2016. https://arxiv.org/abs/1508.06576
 
-Feel free to reach out if you encounter any issues or have any questions!
+## Notes
+
+- `models.vgg19(pretrained=True)` uses an argument that newer torchvision versions deprecate in favor of `weights=`. It was not changed or re-run here.
+- The first run downloads the VGG-19 ImageNet weights (a few hundred MB).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
