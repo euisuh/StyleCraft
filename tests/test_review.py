@@ -1,0 +1,495 @@
+import os
+import stat
+from pathlib import Path
+
+import pytest
+import torch
+from PIL import Image
+from test_core import tiny_model
+from torch import nn
+
+from stylecraft import cli, core
+from stylecraft import gif as progress_gif
+from stylecraft import model as vgg_model
+from stylecraft.images import load_image, save_image, tensor_to_image
+
+
+def test_exif_orientation(tmp_path):
+    path = tmp_path / "photo.png"
+    image = Image.new("RGB", (64, 32), "red")
+    image.paste("blue", (0, 0, 32, 32))
+    exif = image.getexif()
+    exif[0x0112] = 6
+    image.save(path, exif=exif)
+    result = tensor_to_image(load_image(path, size=32))
+    assert result.size == (32, 64)
+    assert result.getpixel((16, 16)) == pytest.approx((0, 0, 255), abs=1)
+    assert result.getpixel((16, 48)) == pytest.approx((255, 0, 0), abs=1)
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "P"])
+def test_transparency_composites_onto_white(tmp_path, mode):
+    path = tmp_path / "transparent.png"
+    image = Image.new("RGBA", (16, 16), (0, 0, 0, 0)).convert(mode)
+    image.save(path)
+    result = tensor_to_image(load_image(path, size=16))
+    assert result.getpixel((0, 0)) == pytest.approx((255, 255, 255), abs=1)
+
+
+def test_failed_encoding_preserves_destination(tmp_path, monkeypatch):
+    output = tmp_path / "result.png"
+    output.write_bytes(b"previous result")
+
+    def fail(_image, handle, **_):
+        handle.write(b"partial encoding")
+        raise OSError("encode failed")
+
+    monkeypatch.setattr(Image.Image, "save", fail)
+    with pytest.raises(OSError, match="encode failed"):
+        save_image(torch.zeros(1, 3, 2, 2), output)
+    assert output.read_bytes() == b"previous result"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_decoder_allowlists(tmp_path, capsys):
+    path = tmp_path / "step-000000.png"
+    Image.new("1", (16, 16)).save(path, format="PPM")
+    with pytest.raises(OSError):
+        load_image(path)
+    Image.new("RGB", (16, 16)).save(path, format="JPEG")
+    with pytest.raises(SystemExit, match="2"):
+        progress_gif.cli([str(tmp_path), str(tmp_path / "out.gif")])
+    assert "cannot identify image" in capsys.readouterr().err
+
+
+def test_gif_samples_and_rejects_oversized_checkpoints(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(progress_gif, "MAX_FRAMES", 3)
+    for index in range(5):
+        Image.new("RGB", (16, 16), (index * 50, 0, 0)).save(
+            tmp_path / f"step-{index:06}.png"
+        )
+    output = tmp_path / "out.gif"
+    progress_gif.cli([str(tmp_path), str(output)])
+    with Image.open(output) as gif:
+        assert gif.n_frames == 3
+        for index, red in enumerate((0, 100, 200)):
+            gif.seek(index)
+            assert gif.convert("RGB").getpixel((0, 0)) == (red, 0, 0)
+
+    Image.new("1", (1025, 1024)).save(tmp_path / "step-000004.png")
+    with pytest.raises(SystemExit, match="2"):
+        progress_gif.cli([str(tmp_path), str(output)])
+    assert "checkpoint exceeds" in capsys.readouterr().err
+
+
+def test_device_priority(monkeypatch):
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert cli.resolve_device("auto") == "mps"
+    assert cli.resolve_device("cpu") == "cpu"
+    with pytest.raises(ValueError, match="unavailable"):
+        cli.resolve_device("cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert cli.resolve_device("auto") == "cuda"
+    assert cli.resolve_device("mps") == "mps"
+
+
+@pytest.fixture
+def job(tmp_path):
+    source = tmp_path / "input.png"
+    Image.new("RGB", (96, 64), "#336699").save(source)
+    return [str(source), str(source), str(tmp_path / "result.png"), "--device", "cpu"]
+
+
+def test_weight_failure_allows_retry(job, tmp_path, monkeypatch, capsys):
+    def fail(**_):
+        raise RuntimeError("hash mismatch")
+
+    monkeypatch.setattr(cli, "load_model", fail)
+    args = [*job, "--size", "32", "--steps", "1", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(args)
+    assert "could not load VGG-19 weights: hash mismatch" in capsys.readouterr().err
+    assert not (tmp_path / "result.png.frames").exists()
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    cli.cli(args)
+    assert (tmp_path / "result.png").is_file()
+
+
+def test_interrupted_run_removes_initial_checkpoint(job, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+
+    def interrupt(_steps):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(core, "tqdm", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cli.cli([*job, "--size", "32", "--save-every", "1"])
+    assert not (tmp_path / "result.png.frames").exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--lr", "1e100"], "fit in float32"),
+        (["--seed", "7"], "--seed requires --init noise"),
+        (["--size", "64", "--coarse-size", "64"], "strictly increase"),
+    ],
+)
+def test_incompatible_options(job, options, message, capsys):
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, *options])
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("optimizer_name", ["adam", "lbfgs"])
+def test_content_loss_reduces_error(optimizer_name):
+    model = nn.Sequential(*(nn.Identity() for _ in range(30)))
+    content = torch.zeros(1, 3, 8, 8)
+    initial = torch.ones_like(content)
+    result = core.stylize(
+        content,
+        content,
+        model,
+        initial=initial,
+        style_weight=0,
+        steps=3,
+        lr=0.5,
+        optimizer_name=optimizer_name,
+    )
+    assert result.square().mean() < initial.square().mean()
+
+
+def test_multiresolution_warm_start_and_checkpoints(job, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    original = core.stylize
+    starts = []
+    results = []
+
+    def observe(content, style, model, **kwargs):
+        starts.append(kwargs["initial"])
+        results.append(original(content, style, model, **kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(cli, "stylize", observe)
+    cli.cli(
+        [
+            *job,
+            "--coarse-size",
+            "32",
+            "--size",
+            "64",
+            "--steps",
+            "1",
+            "--optimizer",
+            "lbfgs",
+            "--init",
+            "noise",
+            "--seed",
+            "7",
+            "--tv-weight",
+            "0.1",
+            "--save-every",
+            "3",
+        ]
+    )
+    assert starts[0] is None
+    torch.testing.assert_close(
+        starts[1],
+        torch.nn.functional.interpolate(
+            results[0],
+            size=(64, 96),
+            mode="bilinear",
+            align_corners=False,
+        ),
+    )
+    frames = tmp_path / "result.png.frames"
+    assert sorted(path.name for path in frames.iterdir()) == [
+        "step-000000.png",
+        "step-000001.png",
+        "step-000002.png",
+    ]
+    with Image.open(tmp_path / "result.png") as image:
+        assert image.size == (96, 64)
+    output = tmp_path / "progress.gif"
+    progress_gif.cli([str(frames), str(output)])
+    with Image.open(output) as gif:
+        assert gif.n_frames >= 2
+        for index in range(gif.n_frames):
+            gif.seek(index)
+            assert gif.size == (96, 64)
+            assert gif.convert("RGB").getpixel((95, 63)) != (0, 0, 0)
+
+
+def test_vgg_feature_indices_and_shapes():
+    model = vgg_model.models.vgg19(weights=None).features.eval()
+    assert all(isinstance(model[index], nn.ReLU) for index in core.LAYERS)
+    with torch.no_grad():
+        features = core.get_features(torch.zeros(1, 3, 32, 48), model)
+    assert [tuple(feature.shape) for feature in features.values()] == [
+        (1, 64, 32, 48),
+        (1, 128, 16, 24),
+        (1, 256, 8, 12),
+        (1, 512, 4, 6),
+        (1, 512, 2, 3),
+    ]
+
+
+def test_gif_encoding_failure_preserves_destination(tmp_path, monkeypatch, capsys):
+    Image.new("RGB", (16, 16)).save(tmp_path / "step-000000.png")
+    output = tmp_path / "out.gif"
+    output.write_bytes(b"previous GIF")
+
+    def fail(_image, handle, **_):
+        handle.write(b"partial encoding")
+        raise OSError("encode failed")
+
+    monkeypatch.setattr(Image.Image, "save", fail)
+    with pytest.raises(SystemExit, match="2"):
+        progress_gif.cli([str(tmp_path), str(output)])
+    assert "encode failed" in capsys.readouterr().err
+    assert output.read_bytes() == b"previous GIF"
+
+
+def test_encoded_input_limit_precedes_decoder(tmp_path, monkeypatch):
+    from stylecraft import images
+
+    path = tmp_path / "input.webp"
+    path.write_bytes(b"oversized")
+    monkeypatch.setattr(images, "MAX_INPUT_BYTES", 8)
+    monkeypatch.setattr(Image, "open", lambda *_, **__: pytest.fail("opened decoder"))
+    with pytest.raises(ValueError, match="encoded bytes"):
+        load_image(path)
+
+
+def test_cached_weights_are_checked_before_loading(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "checkpoints" / "vgg19-dcbb9e9d.pth"
+    checkpoint.parent.mkdir()
+    checkpoint.write_bytes(b"invalid checkpoint")
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        torch, "load", lambda *_, **__: pytest.fail("loaded unchecked weights")
+    )
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        cli.load_model()
+
+
+@pytest.mark.parametrize(("extension", "width"), [("jpg", 65501), ("webp", 16384)])
+def test_encoder_limits(job, monkeypatch, capsys, extension, width):
+    job[2] = str(Path(job[2]).with_suffix(f".{extension}"))
+    monkeypatch.setattr(
+        cli, "load_image", lambda *_, **__: torch.zeros(1, 3, 16, width)
+    )
+    monkeypatch.setattr(cli, "load_model", lambda: pytest.fail("loaded model"))
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32"])
+    assert "output sides must be at most" in capsys.readouterr().err
+
+
+def test_output_modes(tmp_path):
+    output = tmp_path / "out.png"
+    image = torch.zeros(1, 3, 2, 2)
+    previous = os.umask(0o027)
+    try:
+        save_image(image, output)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o640
+    output.chmod(0o664)
+    save_image(image, output)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o664
+
+
+@pytest.mark.parametrize("optimizer", ["adam", "lbfgs"])
+def test_divergence_is_reported(job, tmp_path, monkeypatch, capsys, optimizer):
+    class NaN(nn.Module):
+        def forward(self, image):
+            return image * float("nan")
+
+    model = nn.Sequential(NaN(), *(nn.Identity() for _ in range(29)))
+    monkeypatch.setattr(cli, "load_model", lambda: model)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(
+            [
+                *job,
+                "--size",
+                "32",
+                "--steps",
+                "1",
+                "--save-every",
+                "1",
+                "--optimizer",
+                optimizer,
+            ]
+        )
+    assert "optimization diverged at step 1" in capsys.readouterr().err
+    assert not (tmp_path / "result.png.frames").exists()
+    assert not (tmp_path / "result.png").exists()
+
+
+def test_oom_removes_partial_run(job, tmp_path, monkeypatch, capsys):
+    def fail(*_, frames, **__):
+        (frames / "step-000001.png").touch()
+        raise torch.OutOfMemoryError("simulated OOM")
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(cli, "stylize", fail)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32", "--save-every", "1"])
+    assert "out of memory. Reduce --size" in capsys.readouterr().err
+    assert not (tmp_path / "result.png.frames").exists()
+
+
+def test_preserve_color_exports_content_chroma(job, tmp_path, monkeypatch):
+    style = tmp_path / "style.png"
+    Image.new("RGB", (64, 64), (235, 220, 190)).save(style)
+    job[1] = str(style)
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    cli.cli(
+        [
+            *job,
+            "--size",
+            "32",
+            "--steps",
+            "1",
+            "--init",
+            "noise",
+            "--seed",
+            "7",
+            "--preserve-color",
+            "--save-every",
+            "1",
+        ]
+    )
+    for output in (
+        tmp_path / "result.png",
+        tmp_path / "result.png.frames" / "step-000000.png",
+    ):
+        with Image.open(output) as image:
+            assert image.getextrema()[0][0] < image.getextrema()[0][1]
+            for red, green, blue in image.get_flattened_data():
+                assert (green - red, blue - red) == pytest.approx((51, 102), abs=1)
+
+
+def test_16bit_grayscale_png_preserves_midtones(tmp_path):
+    path = tmp_path / "16bit.png"
+    Image.new("I;16", (16, 16), 32768).save(path)
+    result = tensor_to_image(load_image(path, size=16))
+    assert result.getpixel((0, 0)) == pytest.approx((128, 128, 128), abs=1)
+
+
+@pytest.mark.parametrize(("mode", "white"), [("I", 1000), ("F", 1.0), ("F", 10.0)])
+def test_tiff_grayscale_preserves_midtones(tmp_path, mode, white):
+    path = tmp_path / "grayscale.tiff"
+    image = Image.new(mode, (16, 16), white)
+    image.paste(white / 2 if mode == "F" else white // 2, (0, 0, 8, 16))
+    image.save(path)
+    result = tensor_to_image(load_image(path, size=16))
+    assert result.getpixel((0, 0)) == pytest.approx((128, 128, 128), abs=1)
+    assert result.getpixel((15, 15)) == pytest.approx((255, 255, 255), abs=1)
+
+
+def test_gif_drops_checkpoint_metadata(tmp_path):
+    from PIL.PngImagePlugin import PngInfo
+
+    metadata = PngInfo()
+    metadata.add_text("comment", "private checkpoint comment")
+    for step, color in enumerate(("red", "blue")):
+        Image.new("RGB", (16, 16), color).save(
+            tmp_path / f"step-{step:06d}.png", pnginfo=metadata
+        )
+    output = tmp_path / "result.gif"
+    progress_gif.cli([str(tmp_path), str(output)])
+    with Image.open(output) as gif:
+        assert gif.n_frames == 2
+        for frame in range(gif.n_frames):
+            gif.seek(frame)
+            assert "comment" not in gif.info
+
+
+def test_transfer_matches_cli(job, tmp_path, monkeypatch, capsys):
+    from stylecraft import transfer
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    output = tmp_path / "api.png"
+    assert (
+        transfer(
+            *job[:2],
+            output,
+            device="cpu",
+            size=64,
+            coarse_sizes=(32,),
+            steps=1,
+            preserve_color=True,
+            save_every=2,
+            optimizer_name="lbfgs",
+        )
+        == output
+    )
+    cli.cli(
+        [
+            *job,
+            "--size",
+            "64",
+            "--coarse-size",
+            "32",
+            "--steps",
+            "1",
+            "--preserve-color",
+            "--save-every",
+            "2",
+            "--optimizer",
+            "lbfgs",
+            "--lr",
+            "1",
+            "--quiet",
+        ]
+    )
+    assert output.read_bytes() == Path(job[2]).read_bytes()
+    frames = tmp_path / "api.png.frames"
+    assert sorted(path.name for path in frames.iterdir()) == [
+        "step-000000.png",
+        "step-000001.png",
+        "step-000002.png",
+    ]
+    assert capsys.readouterr().err == ""
+
+
+def test_benchmark_emits_metrics(tmp_path, monkeypatch, capsys):
+    import json
+
+    pytest.importorskip("resource")
+
+    from benchmarks import compare
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    output = tmp_path / "benchmark.png"
+    compare.main(["cpu", str(output)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["device"] == "cpu"
+    assert report["seconds"] >= 0
+    assert report["peak_host_mib"] > 0
+    assert report["output"] == str(output)
+    with Image.open(output) as image:
+        assert min(image.size) == 192
+
+
+def test_backend_error_removes_partial_run(job, tmp_path, monkeypatch, capsys):
+    def fail(*_, frames, **__):
+        (frames / "step-000001.png").touch()
+        raise RuntimeError("simulated backend failure")
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(cli, "stylize", fail)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32", "--save-every", "1"])
+    assert "cpu backend error: simulated backend failure" in capsys.readouterr().err
+    assert not (tmp_path / "result.png.frames").exists()
+
+
+def test_stylize_validates_tensor_batch_and_checkpoint_interval(tmp_path):
+    image = torch.zeros(1, 3, 8, 8)
+    with pytest.raises(ValueError, match="batch size 1"):
+        core.stylize(image, image.repeat(2, 1, 1, 1), None)
+    with pytest.raises(ValueError, match="positive save_every"):
+        core.stylize(image, image, None, frames=tmp_path)

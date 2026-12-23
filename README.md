@@ -1,67 +1,143 @@
 # StyleCraft
 
-> Early project (2024): course submission for the CUDA Advanced Libraries course (PyTorch neural style transfer). Kept for reference; not maintained.
+[![CI](https://github.com/euisuh/StyleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/StyleCraft/actions/workflows/ci.yml)
 
-This repository contains the project submission by **Euisuh Jeong** for the CUDA Advanced Libraries course. 
+Transfer the colors and textures of a style image onto a photo with PyTorch and pretrained VGG-19. StyleCraft started as a course project on CUDA libraries.
 
-This Python project leverages the power of deep learning and GPUs to perform image style transfer, a process where the artistic style of one image is applied to the content of another. Utilizing PyTorch and a pre-trained VGG-19 model, the program transforms images by merging the style of one image with the content of another. The script is designed to work efficiently on GPUs, making it suitable for handling high-resolution images. It features functions for image loading, preprocessing, and displaying results, providing a foundation for further customization and exploration in the field of artistic image manipulation. This project is ideal for those interested in computer vision, artificial intelligence, and creative applications of deep learning.
+| Content | Style | Default blend | More content detail |
+| --- | --- | --- | --- |
+| <img src="assets/blue-marble.jpeg" alt="NASA Blue Marble image" width="200"> | <img src="assets/starry-night.jpeg" alt="The Starry Night by Vincent van Gogh" width="125"> | <img src="assets/out1.jpeg" alt="Stylized photo at the default style weight" width="200"> | <img src="assets/out.jpeg" alt="Stylized photo with a lower style weight" width="200"> |
 
-| Original | Style | Result |
-|----------|-------|--------|
-| <img src="assets/newjeans-omg.jpeg" height="200"/> | <img src="assets/les-demoiselles-davignon.jpeg" height="200"/> | <img src="assets/out1.jpeg" height="200"/> |
+Demo sources are public-domain images. *Blue Marble* is credited to NASA/NOAA/GSFC/Suomi NPP/VIIRS/Norman Kuring. *The Starry Night* is by Vincent van Gogh, digitized by Google Art Project. [Blue Marble source and rights](https://commons.wikimedia.org/wiki/File:Blue_Marble.jpg) · [The Starry Night source and rights](https://commons.wikimedia.org/wiki/File:Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg)
 
+Both samples use `--size 192 --steps 150`. The left result uses the default loss weights. The right result uses `--style-weight 100000`.
 
+![Optimization from the original photo to the stylized result](assets/progress.gif)
 
-## Running the Code
+## Install
 
-To run the code, follow these steps:
+Use Python 3.10 or newer. CI runs on Python 3.10, 3.12, and 3.13.
 
-1. **Install Requirements**: First, make sure you have all the required dependencies installed. You can install them using pip by running the following command in your terminal:
+```sh
+python -m pip install git+https://github.com/euisuh/StyleCraft
+# Or run directly with uv
+uvx --from git+https://github.com/euisuh/StyleCraft stylecraft content.jpg style.jpg result.png
+```
 
-    ```
-    pip install -r requirements.txt
-    ```
+`python -m stylecraft` also runs the installed CLI. Tagged wheels are distributed via [GitHub Releases](https://github.com/euisuh/StyleCraft/releases). The Git install above works directly from the source repository.
 
-2. **Run the Script**: Once you have installed the requirements, you can run the main script. Make sure to replace `<content_image_path>`, `<style_image_path>`, and `<output_path>` with the actual paths of your input image, style image, and desired output image respectively. Run the following command:
+For a local checkout:
 
-    ```
-    python main.py <content_image_path> <style_image_path> <output_path>
-    ```
+**Linux CPU only**
 
-    For example:
+```sh
+python -m pip install "torch>=2.6,<3" "torchvision>=0.21" --index-url https://download.pytorch.org/whl/cpu
+python -m pip install .
+```
 
-    ```
-    python main.py assets/newjeans-omg.jpeg assets/les-demoiselles-davignon.jpeg result.jpeg
-    ```
+**CUDA or macOS**
 
-3. **Check the Output**: Once the script finishes running, you should find the styled image saved at the specified output path.
+```sh
+python -m pip install .
+```
+
+StyleCraft selects CUDA, Apple Silicon MPS, then CPU in that order. Use `--device cuda`, `--device mps`, or `--device cpu` to select a backend explicitly.
+
+```sh
+stylecraft assets/blue-marble.jpeg assets/starry-night.jpeg result.jpeg
+```
+
+The first run downloads the ImageNet VGG-19 weights (about 548 MB). StyleCraft verifies the SHA-256 checksum before loading downloaded or cached weights. [Torchvision VGG-19 documentation](https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.vgg19.html)
+
+## Tuning
+
+- For a quick preview, use `--size 192 --steps 50`.
+- For a stronger style, increase `--style-weight` or decrease `--content-weight`. Their defaults are `1000000` and `1`. Adam uses `--lr 0.02` and `--steps 300` by default. `--iters` is an alias for `--steps`.
+- To change the texture scale, adjust `--style-scale`. The content short side defaults to `--size 512`. The style short side defaults to half that size. Both resizes preserve aspect ratio.
+- Use `--preserve-color` to transfer luminance texture while keeping the content image’s colors. For example, run `stylecraft content.jpg style.jpg result.png --preserve-color`.
+- Use `--init noise --seed 7` to repeat the noise initialization. The default starts from the content image.
+
+Each resized short side must be 16–1024 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data, 16 million pixels before resize and 1,048,576 pixels after resize. For a large or very wide image, reduce the requested size or crop the source.
+
+Inputs can be PNG, JPEG, WebP, BMP, GIF, or TIFF. Animated or multi-page inputs use the first frame. StyleCraft applies EXIF orientation and composites transparency onto white before resizing. Unsigned 16-bit grayscale uses the full 0–65,535 range. Signed integer and float grayscale scale against the image peak, with a minimum white point of 255 and 1.0, respectively. Negative values map to black. Output can be PNG, JPEG, WebP, BMP, or TIFF. JPEG and WebP also limit each side to 65,500 and 16,383 pixels, respectively.
+
+## Coarse-to-fine optimization
+
+```sh
+stylecraft assets/blue-marble.jpeg assets/starry-night.jpeg result.png \
+  --coarse-size 192 --coarse-size 256 --size 512 --steps 25 \
+  --optimizer lbfgs --tv-weight 0.1
+```
+
+Repeat `--coarse-size` in ascending order to run smaller stages before `--size`. Each stage runs `--steps` optimizer steps. StyleCraft upsamples the preceding result to initialize each later stage. `--optimizer lbfgs` uses a default learning rate of 1.0 and may evaluate the loss several times per step. The progress bar shows the loss returned by the optimizer for each step. RGB clamping after each step can make L-BFGS curvature history less accurate near saturated pixels. `--tv-weight` penalizes abrupt changes between neighboring pixels and defaults to zero.
+
+Wall time for the demo pair on an Apple Silicon CPU with four OpenMP threads, PyTorch 2.10, and cached weights. Each row uses 50 optimizer steps in total.
+
+| Optimizer | Short sides and steps | Wall time |
+| --- | --- | ---: |
+| Adam | 192 px × 50 | 8.8 s |
+| Adam | 96 px × 25, then 192 px × 25 | 5.1 s |
+| L-BFGS | 96 px × 25, then 192 px × 25 | 15.0 s |
+
+## Progress GIF
+
+```sh
+stylecraft assets/blue-marble.jpeg assets/starry-night.jpeg \
+  result.jpeg --size 192 --steps 150 --save-every 15
+stylecraft-gif result.jpeg.frames progress.gif
+```
+
+`--save-every` writes the initial state, every Nth step, and the final state as PNGs to a new directory next to the output. Use a fresh output name to keep an earlier run's frames. The GIF script sorts checkpoints by step and fits them onto a shared canvas within 480 × 480 px. It accepts PNG checkpoints up to 1,048,576 pixels each and evenly samples up to 120 frames, retaining the first and last. Multi-resolution runs include the last checkpoint of each stage.
 
 ## Method
 
-`main.py` follows the optimization-based style transfer of Gatys et al. (2016):
+StyleCraft follows [Gatys et al.](https://arxiv.org/abs/1508.06576). A frozen VGG-19 with average pooling extracts the reference features once per resolution. The optimizer updates the output pixels using the content loss at `conv4_1` and the style loss across five VGG blocks. Each Gram matrix is normalized by its own channel count and spatial area. Updates are clamped to the valid RGB range, and export reverses ImageNet normalization before conversion.
 
-- Features come from the convolutional layers of a pre-trained VGG-19 (`torchvision`), with each max-pooling layer replaced by average pooling (kernel 2, stride 2).
-- The output image starts as a copy of the content image and is the only thing optimized (Adam, lr 0.003, 300 iterations).
-- Content loss: mean squared difference of `conv4_1` activations between the output and the content image.
-- Style loss: mean squared difference of Gram matrices of the output and style image at `conv1_1` to `conv5_1`, with per-layer weights 1.0, 0.75, 0.2, 0.2, 0.2.
-- The content image is resized to a shorter side of 512 px; the style image to half its shorter side. The device is CUDA if available, otherwise CPU.
-- The saved image is the optimized tensor converted directly to PIL; the ImageNet normalization applied on load is not undone, so colors may differ from the inputs.
+## Python API
 
-## Files
+```python
+from stylecraft import transfer
 
-- `main.py` + `utils.py`: the working script and its image I/O helpers.
-- `main1.py`: an earlier single-file copy of the same code with the helpers inlined (it also imports `matplotlib`, unused). It is not needed to run the project; use `main.py`.
-- `assets/`: example content/style images and outputs.
+transfer(
+    "content.jpg",
+    "style.jpg",
+    "result.png",
+    size=192,
+    coarse_sizes=(96,),
+    steps=25,
+    preserve_color=True,
+    device="auto",
+)
+```
 
-## Reference
+For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_image` from `stylecraft`. Adam defaults to a learning rate of 0.02 and L-BFGS to 1.0 in both the CLI and Python API. Use `--quiet` in the CLI or `progress=False` in `stylize()` to suppress the progress bar. `transfer()` is quiet by default.
 
-L. A. Gatys, A. S. Ecker, M. Bethge. *A Neural Algorithm of Artistic Style.* arXiv:1508.06576, 2016. https://arxiv.org/abs/1508.06576
+## Backend benchmark
 
-## Notes
+From a local checkout on Linux or macOS, run the bundled demo once to cache the VGG-19 weights. Then run each available backend in a separate process with the same settings.
 
-- `models.vgg19(pretrained=True)` uses an argument that newer torchvision versions deprecate in favor of `weights=`. It was not changed or re-run here.
-- The first run downloads the VGG-19 ImageNet weights (a few hundred MB).
+```sh
+python -m benchmarks.compare cpu cpu.png
+python -m benchmarks.compare cuda cuda.png
+python -m benchmarks.compare mps mps.png
+```
 
-## License
+Each run uses 50 Adam steps at a 192 px short side and reports wall time and peak host process memory as JSON. Wall time includes model loading, optimization, and PNG export. Peak host memory excludes dedicated GPU memory. Compare the saved PNGs side by side for visual quality. Use the same machine and cached weights when comparing backends. One cached run on Apple Silicon with PyTorch 2.10.0 measured 7.47 s and 1,357 MiB peak host memory on CPU.
 
-MIT, see [LICENSE](LICENSE).
+## Development
+
+```sh
+python -m pip install . pytest ruff
+python -m pytest -q
+python -m ruff check .
+python -m ruff format --check .
+python -m pip wheel --no-deps .
+```
+
+GitHub Actions builds and installs the wheel with CPU PyTorch, checks the installed commands outside the checkout, and runs tests, lint, and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
+
+## Releasing
+
+Once the release changes are merged, tag the merged commit with the package version (for example, `v0.1.0`). The tag workflow checks the installed version, runs the test and lint gates, and publishes the tested wheel to GitHub Releases and PyPI. Before the first tag, configure the GitHub `pypi` environment and register a PyPI Trusted Publisher for `euisuh/StyleCraft`, workflow `release.yml`, environment `pypi`. [PyPI first-release setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+
+[MIT license](LICENSE)
