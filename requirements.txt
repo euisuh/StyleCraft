@@ -1,5 +1,4 @@
-torch
-torchvision
-matplotlib
+torch>=2.0,<3
+torchvision>=0.15
 tqdm
-pillow
+pillow>=9.1

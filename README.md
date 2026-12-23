@@ -1,67 +1,55 @@
 # StyleCraft
 
-> Early project (2024): course submission for the CUDA Advanced Libraries course (PyTorch neural style transfer). Kept for reference; not maintained.
+Transfer the colors and textures of a style image onto a photo with PyTorch and pretrained VGG-19. StyleCraft uses CUDA when available and runs on CPU otherwise.
 
-This repository contains the project submission by **Euisuh Jeong** for the CUDA Advanced Libraries course. 
+```sh
+python -m pip install -r requirements.txt
+python main.py assets/newjeans-omg.jpeg assets/les-demoiselles-davignon.jpeg result.jpeg
+```
 
-This Python project leverages the power of deep learning and GPUs to perform image style transfer, a process where the artistic style of one image is applied to the content of another. Utilizing PyTorch and a pre-trained VGG-19 model, the program transforms images by merging the style of one image with the content of another. The script is designed to work efficiently on GPUs, making it suitable for handling high-resolution images. It features functions for image loading, preprocessing, and displaying results, providing a foundation for further customization and exploration in the field of artistic image manipulation. This project is ideal for those interested in computer vision, artificial intelligence, and creative applications of deep learning.
+The first run downloads the ImageNet VGG-19 weights (about 548 MB). [Torchvision VGG-19 documentation](https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.vgg19.html)
 
-| Original | Style | Result |
-|----------|-------|--------|
-| <img src="assets/newjeans-omg.jpeg" height="200"/> | <img src="assets/les-demoiselles-davignon.jpeg" height="200"/> | <img src="assets/out1.jpeg" height="200"/> |
+## Results
 
+| Content | Style | Default blend | More content detail |
+| --- | --- | --- | --- |
+| <img src="assets/newjeans-omg.jpeg" alt="NewJeans photo" width="200"> | <img src="assets/les-demoiselles-davignon.jpeg" alt="Les Demoiselles d’Avignon painting" width="125"> | <img src="assets/out1.jpeg" alt="Stylized photo at the default style weight" width="200"> | <img src="assets/out.jpeg" alt="Stylized photo with a lower style weight" width="200"> |
 
+Both samples use `--size 192 --steps 150`. The left result uses the default loss weights. The right result uses `--style-weight 100000`.
 
-## Running the Code
+## Tuning
 
-To run the code, follow these steps:
+- For a quick preview, use `--size 192 --steps 50`.
+- For a stronger style, increase `--style-weight` or decrease `--content-weight`. Their defaults are `1000000` and `1`. Adam uses `--lr 0.02` and `--steps 300` by default. `--iters` is an alias for `--steps`.
+- To change the texture scale, adjust `--style-scale`. The content short side defaults to `--size 512`. The style short side defaults to half that size. Both resizes preserve aspect ratio.
+- Use `--init noise --seed 7` to repeat the noise initialization. The default starts from the content image.
 
-1. **Install Requirements**: First, make sure you have all the required dependencies installed. You can install them using pip by running the following command in your terminal:
+Each resized short side must be 16–1024 px. Style inputs need at least 64 px on each side. Each input is limited to 16 million pixels before resize and 1,048,576 pixels after resize. For a large or very wide image, reduce the requested size or crop the source.
 
-    ```
-    pip install -r requirements.txt
-    ```
+## Progress GIF
 
-2. **Run the Script**: Once you have installed the requirements, you can run the main script. Make sure to replace `<content_image_path>`, `<style_image_path>`, and `<output_path>` with the actual paths of your input image, style image, and desired output image respectively. Run the following command:
+```sh
+python main.py assets/newjeans-omg.jpeg assets/les-demoiselles-davignon.jpeg \
+  result.jpeg --size 192 --steps 150 --save-every 15
+python progress_gif.py result.jpeg.frames progress.gif
+```
 
-    ```
-    python main.py <content_image_path> <style_image_path> <output_path>
-    ```
+`--save-every` writes the initial state, every Nth step, and the final state as PNGs to a new directory next to the output. Use a fresh output name to keep an earlier run's frames. The GIF script sorts checkpoints by step and fits them within 480 × 480 px.
 
-    For example:
-
-    ```
-    python main.py assets/newjeans-omg.jpeg assets/les-demoiselles-davignon.jpeg result.jpeg
-    ```
-
-3. **Check the Output**: Once the script finishes running, you should find the styled image saved at the specified output path.
+![Optimization from the original photo to the stylized result](assets/progress.gif)
 
 ## Method
 
-`main.py` follows the optimization-based style transfer of Gatys et al. (2016):
+StyleCraft follows [Gatys et al.](https://arxiv.org/abs/1508.06576). A frozen VGG-19 with average pooling extracts the reference features once. The optimizer updates the output pixels using the content loss at `conv4_1` and the style loss across five VGG blocks. Each Gram matrix is normalized by its own channel count and spatial area. Pixel values stay within the valid RGB range, and export reverses ImageNet normalization before conversion.
 
-- Features come from the convolutional layers of a pre-trained VGG-19 (`torchvision`), with each max-pooling layer replaced by average pooling (kernel 2, stride 2).
-- The output image starts as a copy of the content image and is the only thing optimized (Adam, lr 0.003, 300 iterations).
-- Content loss: mean squared difference of `conv4_1` activations between the output and the content image.
-- Style loss: mean squared difference of Gram matrices of the output and style image at `conv1_1` to `conv5_1`, with per-layer weights 1.0, 0.75, 0.2, 0.2, 0.2.
-- The content image is resized to a shorter side of 512 px; the style image to half its shorter side. The device is CUDA if available, otherwise CPU.
-- The saved image is the optimized tensor converted directly to PIL; the ImageNet normalization applied on load is not undone, so colors may differ from the inputs.
+## Development
 
-## Files
+```sh
+python -m pip install -r requirements.txt pytest ruff
+python -m pytest -q
+python -m ruff check .
+```
 
-- `main.py` + `utils.py`: the working script and its image I/O helpers.
-- `main1.py`: an earlier single-file copy of the same code with the helpers inlined (it also imports `matplotlib`, unused). It is not needed to run the project; use `main.py`.
-- `assets/`: example content/style images and outputs.
+GitHub Actions runs both checks with CPU PyTorch. The tests use a small model and run without downloading weights.
 
-## Reference
-
-L. A. Gatys, A. S. Ecker, M. Bethge. *A Neural Algorithm of Artistic Style.* arXiv:1508.06576, 2016. https://arxiv.org/abs/1508.06576
-
-## Notes
-
-- `models.vgg19(pretrained=True)` uses an argument that newer torchvision versions deprecate in favor of `weights=`. It was not changed or re-run here.
-- The first run downloads the VGG-19 ImageNet weights (a few hundred MB).
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+[MIT license](LICENSE)
