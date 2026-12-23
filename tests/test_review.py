@@ -497,19 +497,24 @@ def test_transfer_matches_cli(job, tmp_path, monkeypatch, capsys):
 
 def test_benchmark_emits_metrics(tmp_path, monkeypatch, capsys):
     import json
-
-    pytest.importorskip("resource")
+    import platform
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
     import compare
 
-    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(compare, "load_model", tiny_model)
     output = tmp_path / "benchmark.png"
     compare.main(["cpu", str(output)])
     report = json.loads(capsys.readouterr().out)
     assert report["device"] == "cpu"
     assert report["seconds"] >= 0
-    assert report["peak_host_mib"] > 0
+    if platform.system() == "Windows":
+        assert report["peak_host_mib"] is None
+    else:
+        assert report["peak_host_mib"] > 0
+    assert report["device_mib"] is None
+    assert report["warmup_steps"] == 2
+    assert "stylecraft_version" in report and "commit" in report
     assert report["output"] == str(output)
     with Image.open(output) as image:
         assert min(image.size) == 192
@@ -525,17 +530,17 @@ def test_benchmark_reports_work_from_nested_and_moved_directories(
     import report
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        compare,
-        "transfer",
-        lambda _, __, output, **kwargs: Image.new("RGB", (16, 16)).save(output),
-    )
+    monkeypatch.setattr(compare, "load_model", tiny_model)
+    monkeypatch.setattr(compare, "stylize", lambda content, *_, **__: content)
     run = Path("run")
     run.mkdir()
     compare.main(["cpu", "run/cpu.png"])
     redirected = run / "redirected.json"
     redirected.write_text(capsys.readouterr().out, encoding="utf-8")
-    report.main([str(redirected)])
+    with pytest.raises(SystemExit, match="2"):
+        report.main([str(redirected)])
+    assert "inside the submission directory" in capsys.readouterr().err
+    report.main([str(redirected), "--allow-external-output"])
     assert '<td>1.0000<td><img src="run/cpu.png"' in capsys.readouterr().out
 
     compare.main(
@@ -664,3 +669,184 @@ def test_late_divergence_preserves_checkpoints(job, tmp_path, monkeypatch):
     assert str(frames) in str(error.value)
     assert (frames / "step-000001.png").is_file()
     assert not (tmp_path / "result.png").exists()
+
+
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_benchmark_times_only_synchronized_optimization(
+    device, tmp_path, monkeypatch, capsys
+):
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import compare
+
+    events = []
+    prepared = SimpleNamespace(to=lambda backend: prepared)
+    for name in ("load_image", "load_model"):
+        monkeypatch.setattr(
+            compare, name, lambda *_, name=name, **__: events.append(name) or prepared
+        )
+    monkeypatch.setattr(compare, "resolve_device", lambda backend: backend)
+    accelerator = getattr(compare.torch, device)
+    monkeypatch.setattr(accelerator, "synchronize", lambda: events.append("sync"))
+    memory_metric = "driver_allocated_memory"
+    if device == "cuda":
+        monkeypatch.setattr(accelerator, "get_device_name", lambda: "Test GPU")
+        monkeypatch.setattr(
+            accelerator, "reset_peak_memory_stats", lambda: events.append("reset")
+        )
+        memory_metric = "max_memory_allocated"
+    monkeypatch.setattr(accelerator, memory_metric, lambda: 2**20)
+    monkeypatch.setattr(
+        compare, "stylize", lambda *_, steps, **__: events.append(steps)
+    )
+    monkeypatch.setattr(compare, "save_image", lambda *_: events.append("save"))
+    stamps = iter((10, 13))
+    monkeypatch.setattr(
+        compare, "perf_counter", lambda: events.append("clock") or next(stamps)
+    )
+
+    compare.main([device, str(tmp_path / "run.png")])
+    reset = ["reset"] if device == "cuda" else []
+    assert events == [
+        "load_image",
+        "load_image",
+        "load_model",
+        2,
+        "sync",
+        *reset,
+        "clock",
+        50,
+        "sync",
+        "clock",
+        "save",
+    ]
+    metadata = json.loads(capsys.readouterr().out)
+    assert metadata["seconds"] == 3
+    assert metadata["device_mib"] == 1
+
+
+@pytest.fixture
+def benchmark_submission(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import report
+
+    run = tmp_path / "run"
+    run.mkdir()
+    Image.new("RGB", (16, 16)).save(run / "cpu.png")
+    return (
+        report,
+        run / "cpu.json",
+        {
+            "device": "cpu",
+            "hardware": "Test CPU",
+            "platform": "test platform",
+            "torch": "2.10.0",
+            "seconds": 1.0,
+            "peak_host_mib": None,
+            "warmup_steps": 2,
+            "commit": "a" * 40,
+            "output": "cpu.png",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("device", 10, "nonempty string"),
+        ("seconds", True, "finite non-negative"),
+        ("seconds", float("nan"), "finite non-negative"),
+        ("device_mib", float("inf"), "finite non-negative"),
+        ("peak_host_mib", -1, "finite non-negative"),
+        ("output", "../outside.png", "inside the submission directory"),
+        ("output", "missing.png", "regular PNG file"),
+    ],
+)
+def test_benchmark_report_rejects_bad_fields(
+    benchmark_submission, field, value, message, capsys
+):
+    import json
+
+    report, path, metadata = benchmark_submission
+    Image.new("RGB", (16, 16)).save(path.parent.parent / "outside.png")
+    path.write_text(json.dumps(metadata | {field: value}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="2"):
+        report.main([str(path)])
+    assert message in capsys.readouterr().err
+
+
+def test_benchmark_report_rejects_oversize_json_before_parsing(
+    benchmark_submission, monkeypatch
+):
+    report, path, _ = benchmark_submission
+    path.write_bytes(b" " * (report.MAX_JSON_BYTES + 1))
+    monkeypatch.setattr(
+        report.json, "loads", lambda _: pytest.fail("parsed oversized JSON")
+    )
+    with pytest.raises(ValueError, match="encoded bytes"):
+        report.read_run(path)
+
+
+def test_benchmark_report_rejects_external_symlink(benchmark_submission):
+    import json
+
+    report, path, metadata = benchmark_submission
+    outside = path.parent.parent / "outside.png"
+    Image.new("RGB", (16, 16)).save(outside)
+    link = path.parent / "link.png"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("runner cannot create symlinks")
+    path.write_text(json.dumps(metadata | {"output": link.name}), encoding="utf-8")
+    with pytest.raises(ValueError, match="inside the submission directory"):
+        report.read_run(path)
+
+
+def test_benchmark_registry_and_regression_comparison(
+    benchmark_submission, monkeypatch, capsys
+):
+    import json
+
+    report, path, metadata = benchmark_submission
+    monkeypatch.chdir(path.parent.parent)
+    report.main(["--registry", "."])
+    assert "No submissions yet." in capsys.readouterr().out
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    candidate = path.with_name("candidate.json")
+    candidate.write_text(
+        json.dumps(metadata | {"commit": "b" * 40, "seconds": 1.2}), encoding="utf-8"
+    )
+    report.main(["--registry", "."])
+    dashboard = capsys.readouterr().out
+    assert "different or unknown StyleCraft revisions" in dashboard
+    assert '<img src="run/cpu.png"' in dashboard
+    assert "n/a" in dashboard
+    report.main([str(path), str(candidate), "--check-regressions"])
+    assert "≥10% slower" in capsys.readouterr().out
+    candidate.write_text(
+        json.dumps(
+            metadata | {"commit": "b" * 40, "seconds": 1.2, "hardware": "Other CPU"}
+        ),
+        encoding="utf-8",
+    )
+    report.main([str(path), str(candidate), "--check-regressions"])
+    assert "≥10% slower" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("animated", [False, True])
+def test_benchmark_report_rejects_nonopaque_or_animated_png(
+    benchmark_submission, animated
+):
+    report, path, _ = benchmark_submission
+    png = path.with_suffix(".png")
+    if animated:
+        Image.new("RGB", (16, 16)).save(
+            png, save_all=True, append_images=[Image.new("RGB", (16, 16), "white")]
+        )
+    else:
+        Image.new("RGBA", (16, 16)).save(png)
+    with pytest.raises(ValueError, match="opaque, still PNG"):
+        report.read_luma(png)

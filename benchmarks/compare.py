@@ -3,15 +3,45 @@
 import argparse
 import json
 import platform
-import resource
+import subprocess
+from importlib.metadata import PackageNotFoundError, version
 from os.path import relpath
 from pathlib import Path
 from time import perf_counter
 
 import torch
 
-from stylecraft import transfer
-from stylecraft.model import resolve_device
+from stylecraft.core import stylize
+from stylecraft.images import load_image, save_image
+from stylecraft.model import load_model, resolve_device
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def peak_host_mib():
+    try:
+        import resource
+    except ImportError:
+        return None
+    peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_unit = 1 if platform.system() == "Darwin" else 1024
+    return round(peak_rss * rss_unit / 2**20, 1)
+
+
+def revision():
+    try:
+        package_version = version("stylecraft")
+    except PackageNotFoundError:
+        package_version = None
+    if not (ROOT / ".git").exists():
+        return package_version, None
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = None
+    return package_version, commit
 
 
 def main(argv=None):
@@ -33,20 +63,43 @@ def main(argv=None):
     except ValueError as error:
         parser.error(str(error))
 
-    assets = Path(__file__).resolve().parents[1] / "assets"
+    assets = ROOT / "assets"
+    content_path, style_path = assets / "blue-marble.jpeg", assets / "starry-night.jpeg"
+    for path in (content_path, style_path):
+        if output == path.resolve() or (output.is_file() and output.samefile(path)):
+            parser.error(f"output would overwrite input image: {path}")
+    if output.suffix.lower() != ".png" or not output.parent.is_dir() or output.is_dir():
+        parser.error("output must resolve to a PNG file in an existing directory")
     torch.set_num_threads(4)
+    content = load_image(content_path, 192).to(device)
+    style = load_image(style_path, 96, min_side=64).to(device)
+    model = load_model().to(device)
+    accelerator = {"cuda": torch.cuda, "mps": torch.mps}.get(device)
+    stylize(content, style, model, steps=2, progress=False)
+    if accelerator is not None:
+        accelerator.synchronize()
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     start = perf_counter()
-    transfer(
-        assets / "blue-marble.jpeg",
-        assets / "starry-night.jpeg",
-        args.output,
-        device=device,
-        size=192,
-        steps=50,
-    )
+    result = stylize(content, style, model, steps=50, progress=False)
+    if accelerator is not None:
+        accelerator.synchronize()
     elapsed = perf_counter() - start
-    peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss_unit = 1 if platform.system() == "Darwin" else 1024
+    device_mib = None
+    if device == "cuda":
+        device_mib = torch.cuda.max_memory_allocated() / 2**20
+    elif device == "mps":
+        device_mib = torch.mps.driver_allocated_memory() / 2**20
+    host_mib = peak_host_mib()
+    package_version, commit = revision()
+    save_image(result, output)
+    report_output = str(output)
+    if args.report is not None:
+        try:
+            report_output = relpath(output, args.report.parent.resolve())
+        except ValueError:
+            # Windows paths on different drives have no relative form.
+            pass
     metadata = json.dumps(
         {
             "device": device,
@@ -57,12 +110,12 @@ def main(argv=None):
             ),
             "torch": str(torch.__version__),
             "seconds": round(elapsed, 3),
-            "peak_host_mib": round(peak_rss * rss_unit / 2**20, 1),
-            "output": (
-                relpath(output, args.report.parent.resolve())
-                if args.report is not None
-                else str(output)
-            ),
+            "peak_host_mib": host_mib,
+            "device_mib": device_mib,
+            "stylecraft_version": package_version,
+            "commit": commit,
+            "warmup_steps": 2,
+            "output": report_output,
         }
     )
     if args.report is None:

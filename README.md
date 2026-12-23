@@ -114,7 +114,7 @@ For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_im
 
 ## Backend benchmark
 
-From a local checkout on Linux or macOS, run the bundled demo once to cache the VGG-19 weights. Then run each available backend in a separate process with the same settings.
+From a local checkout on Linux, macOS, or Windows, run each available backend in a separate process. The first run downloads and caches the VGG-19 weights if needed.
 
 ```sh
 python -m benchmarks.compare cpu cpu.png --report cpu.json
@@ -123,11 +123,11 @@ python -m benchmarks.compare mps mps.png --report mps.json
 python -m benchmarks.report cpu.json cuda.json mps.json > benchmark.html
 ```
 
-Include only the available backends. Open `benchmark.html` locally to compare the output previews, timing, memory, and luminance [SSIM](https://ece.uwaterloo.ca/~z70wang/publications/ssim.pdf) using uniform 8 × 8 windows. The first JSON file supplies the reference. A score of 1 means identical luminance, and lower scores indicate more drift from the reference. Generate the HTML in your working directory so the preview links resolve. Reports accept PNGs up to 8 MiB and 1,048,576 pixels.
+Open `benchmark.html` locally to compare previews, timing, memory, and luminance [SSIM](https://ece.uwaterloo.ca/~z70wang/publications/ssim.pdf) using uniform 8 × 8 windows. The first JSON file supplies the reference. A score of 1 means identical luminance. Generate the HTML in your working directory so preview links resolve. Reports accept JSON files up to 16 KiB and opaque, still PNGs up to 8 MiB and 1,048,576 pixels.
 
-Each run uses 50 Adam steps at a 192 px short side. Wall time includes model loading, optimization, and PNG export. Peak host memory excludes dedicated GPU memory. Use the same code revision and cached weights for every run. Compare runtimes on the same machine when measuring backend speed. One cached run on Apple Silicon with PyTorch 2.10.0 measured 7.47 s and 1,357 MiB peak host memory on CPU.
+The benchmark times 50 Adam steps at a 192 px content short side, after loading the model and images and running two warm-up steps. It synchronizes accelerators around timing and writes the PNG afterward. Host memory is the process lifetime peak through optimization, including setup, and is unavailable on Windows. Device memory is peak PyTorch allocation on CUDA and end-of-run driver allocation on MPS. Compare backend runtimes on the same machine and code revision.
 
-See the [community benchmark registry](benchmarks/submissions/README.md) for how to submit a run and compare it with other hardware. `--report` stores the PNG path relative to the JSON so both files can move together. Without `--report`, the command prints JSON with an absolute PNG path for shell redirection.
+`--report` stores the PNG path relative to the JSON when possible. Keep the PNG alongside the JSON for portable reports. For trusted local JSON that contains absolute paths or paths outside its directory, pass `--allow-external-output` to the report command. See the [community benchmark registry](benchmarks/submissions/README.md) for the dashboard and regression comparisons.
 
 ## Development
 
