@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from PIL import Image
 
-from .core import stylize
+from .core import stylize, validate_optimization
 from .images import OUTPUT_FORMATS, load_image, save_image, validate_output_size
 from .model import load_model, resolve_device
 
@@ -130,12 +130,11 @@ def transfer(
     progress=False,
 ):
     """Stylize two image files and return the path to the saved result."""
-    if init not in ("content", "noise"):
-        raise ValueError("init must be content or noise")
-    if optimizer_name not in ("adam", "lbfgs"):
-        raise ValueError("optimizer_name must be adam or lbfgs")
-    if steps < 1 or (save_every is not None and save_every < 1):
-        raise ValueError("--steps and --save-every must be positive")
+    validate_optimization(
+        steps, lr, init, optimizer_name, (content_weight, style_weight, tv_weight)
+    )
+    if save_every is not None and save_every < 1:
+        raise ValueError("--save-every must be positive")
     if not 16 <= size <= 1024 or not math.isfinite(style_scale):
         raise ValueError("--size must be 16–1024 and --style-scale must be finite")
     sizes = [*coarse_sizes, size]
@@ -146,13 +145,6 @@ def transfer(
     style_size = size * style_scale
     if not 16 <= sizes[0] * style_scale or style_size > 1024:
         raise ValueError("--size times --style-scale must be 16–1024")
-    if lr is not None and not 0 < lr <= torch.finfo(torch.float32).max:
-        raise ValueError("--lr must be finite, positive, and fit in float32")
-    if any(
-        not math.isfinite(weight) or weight < 0
-        for weight in (content_weight, style_weight, tv_weight)
-    ):
-        raise ValueError("loss weights must be finite and non-negative")
     if seed is not None and not 0 <= seed < 2**64:
         raise ValueError("--seed must be between 0 and 2**64 - 1")
     if seed is not None and init != "noise":
@@ -179,10 +171,10 @@ def transfer(
             raise ValueError(f"checkpoint directory already exists: {frames}")
 
     device = resolve_device(device)
+    content = load_image(content_path, size)
+    validate_output_size(content.shape[-2:], OUTPUT_FORMATS[output.suffix.lower()])
+    style = load_image(style_path, int(style_size), min_side=64)
     try:
-        content = load_image(content_path, size)
-        validate_output_size(content.shape[-2:], OUTPUT_FORMATS[output.suffix.lower()])
-        style = load_image(style_path, int(style_size), min_side=64)
         try:
             model = load_model()
         except torch.OutOfMemoryError:
@@ -225,14 +217,13 @@ def transfer(
                     preserve_color=preserve_color,
                     progress=progress,
                 )
-            save_image(target, output)
-        except (RuntimeError, ValueError):
+        except RuntimeError:
             if frames is not None:
                 shutil.rmtree(frames, ignore_errors=True)
             raise
         except OSError:
             raise
-        except BaseException:
+        except BaseException as error:
             if frames is not None:
                 try:
                     files = list(frames.iterdir())
@@ -242,13 +233,20 @@ def transfer(
                         frames.rmdir()
                 except OSError:
                     pass
+                if isinstance(error, ValueError) and frames.is_dir():
+                    raise ValueError(
+                        f"{error} Checkpoints saved in {frames}."
+                    ) from error
             raise
     except torch.OutOfMemoryError as error:
-        raise RuntimeError(
-            "out of memory. Reduce --size or try --device cpu."
-        ) from error
+        hint = (
+            "Reduce --size."
+            if device == "cpu"
+            else "Reduce --size or try --device cpu."
+        )
+        raise RuntimeError(f"out of memory. {hint}") from error
     except RuntimeError as error:
-        raise RuntimeError(
-            f"{device} backend error: {error}. Try --device cpu."
-        ) from error
+        hint = "" if device == "cpu" else " Try --device cpu."
+        raise RuntimeError(f"{device} backend error: {error}.{hint}") from error
+    save_image(target, output)
     return output

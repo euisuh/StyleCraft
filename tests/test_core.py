@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 import torch
 from PIL import Image
@@ -75,7 +77,8 @@ def test_cpu_cli_and_progress_gif(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(cli, "load_model", tiny_model)
     output = tmp_path / "out.png"
-    inputs = ["assets/blue-marble.jpeg", "assets/starry-night.jpeg"]
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    inputs = [str(assets / name) for name in ("blue-marble.jpeg", "starry-night.jpeg")]
     options = [
         "--device",
         "cpu",

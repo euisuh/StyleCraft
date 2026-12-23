@@ -35,11 +35,40 @@ def load_image(image_path, size=512, *, min_side=1):
         return _decode_image(handle, image_path, size, min_side)
 
 
+def _webp_canvas(header):
+    # libwebp can allocate the canvas during Image.open, before size is available.
+    if header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+        return None
+    chunk = header[12:16]
+    if chunk == b"VP8X" and len(header) >= 30:
+        return int.from_bytes(header[24:27], "little") + 1, int.from_bytes(
+            header[27:30], "little"
+        ) + 1
+    if chunk == b"VP8L" and len(header) >= 25 and header[20] == 0x2F:
+        bits = int.from_bytes(header[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if chunk == b"VP8 " and len(header) >= 30 and header[23:26] == b"\x9d\x01\x2a":
+        return (
+            int.from_bytes(header[26:28], "little") & 0x3FFF,
+            int.from_bytes(header[28:30], "little") & 0x3FFF,
+        )
+    raise ValueError("invalid WebP canvas header")
+
+
+def _validate_input_pixels(dimensions, image_path):
+    width, height = dimensions
+    if width * height > MAX_INPUT_PIXELS:
+        raise ValueError(f"{image_path}: input exceeds {MAX_INPUT_PIXELS:,} pixels")
+
+
 def _decode_image(handle, image_path, size, min_side):
+    canvas = _webp_canvas(handle.read(30))
+    handle.seek(0)
+    if canvas is not None:
+        _validate_input_pixels(canvas, image_path)
     with Image.open(handle, formats=INPUT_FORMATS) as image:
         # Check the pixel count before EXIF transposition decodes the image.
-        if image.width * image.height > MAX_INPUT_PIXELS:
-            raise ValueError(f"{image_path}: input exceeds {MAX_INPUT_PIXELS:,} pixels")
+        _validate_input_pixels(image.size, image_path)
         image = ImageOps.exif_transpose(image)
         short, long = sorted(image.size)
         if short < min_side:

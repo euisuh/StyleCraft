@@ -16,7 +16,7 @@ Both samples use `--size 192 --steps 150`. The left result uses the default loss
 
 ## Install
 
-Use Python 3.10 or newer. CI runs on Python 3.10, 3.12, and 3.13.
+Use Python 3.11 or newer. CI runs Python 3.11–3.13 on Linux and Python 3.12 on macOS.
 
 ```sh
 python -m pip install git+https://github.com/euisuh/StyleCraft
@@ -57,7 +57,7 @@ The first run downloads the ImageNet VGG-19 weights (about 548 MB). StyleCraft v
 - Use `--preserve-color` to transfer luminance texture while keeping the content image’s colors. For example, run `stylecraft content.jpg style.jpg result.png --preserve-color`.
 - Use `--init noise --seed 7` to repeat the noise initialization. The default starts from the content image.
 
-Each resized short side must be 16–1024 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data, 16 million pixels before resize and 1,048,576 pixels after resize. For a large or very wide image, reduce the requested size or crop the source.
+Each resized short side must be 16–1024 px. The maximum depends on aspect ratio because the resized image must also fit within 1,048,576 pixels. A square can use 1024 px, while a 4:3 image can use up to 887 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data and 16 million pixels before resize.
 
 Inputs can be PNG, JPEG, WebP, BMP, GIF, or TIFF. Animated or multi-page inputs use the first frame. StyleCraft applies EXIF orientation and composites transparency onto white before resizing. Unsigned 16-bit grayscale uses the full 0–65,535 range. Signed integer and float grayscale scale against the image peak, with a minimum white point of 255 and 1.0, respectively. Negative values map to black. Output can be PNG, JPEG, WebP, BMP, or TIFF. JPEG and WebP also limit each side to 65,500 and 16,383 pixels, respectively.
 
@@ -87,7 +87,7 @@ stylecraft assets/blue-marble.jpeg assets/starry-night.jpeg \
 stylecraft-gif result.jpeg.frames progress.gif
 ```
 
-`--save-every` writes the initial state, every Nth step, and the final state as PNGs to a new directory next to the output. Use a fresh output name to keep an earlier run's frames. The GIF script sorts checkpoints by step and fits them onto a shared canvas within 480 × 480 px. It accepts PNG checkpoints up to 1,048,576 pixels each and evenly samples up to 120 frames, retaining the first and last. Multi-resolution runs include the last checkpoint of each stage.
+`--save-every` writes the initial state, every Nth step, and the final state as PNGs to a new directory next to the output. Use a fresh output name to keep an earlier run's frames. The GIF script sorts checkpoints by step and fits them onto a shared canvas within 480 × 480 px. Each PNG checkpoint can contain up to 8 MiB of encoded data and 1,048,576 pixels. The script evenly samples up to 120 frames, retaining the first and last. Multi-resolution runs include the last checkpoint of each stage.
 
 ## Method
 
@@ -114,30 +114,37 @@ For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_im
 
 ## Backend benchmark
 
-From a local checkout on Linux or macOS, run the bundled demo once to cache the VGG-19 weights. Then run each available backend in a separate process with the same settings.
+From a local checkout on Linux, macOS, or Windows, run each available backend in a separate process. The first run downloads and caches the VGG-19 weights if needed.
 
 ```sh
-python -m benchmarks.compare cpu cpu.png
-python -m benchmarks.compare cuda cuda.png
-python -m benchmarks.compare mps mps.png
+python -m benchmarks.compare cpu cpu.png --report cpu.json
+python -m benchmarks.compare cuda cuda.png --report cuda.json
+python -m benchmarks.compare mps mps.png --report mps.json
+python -m benchmarks.report cpu.json cuda.json mps.json > benchmark.html
 ```
 
-Each run uses 50 Adam steps at a 192 px short side and reports wall time and peak host process memory as JSON. Wall time includes model loading, optimization, and PNG export. Peak host memory excludes dedicated GPU memory. Compare the saved PNGs side by side for visual quality. Use the same machine and cached weights when comparing backends. One cached run on Apple Silicon with PyTorch 2.10.0 measured 7.47 s and 1,357 MiB peak host memory on CPU.
+Open `benchmark.html` locally to compare previews, timing, memory, and luminance [SSIM](https://ece.uwaterloo.ca/~z70wang/publications/ssim.pdf) using uniform 8 × 8 windows. The first JSON file supplies the reference. A score of 1 means identical luminance. Generate the HTML in your working directory so preview links resolve. Reports accept JSON files up to 16 KiB and opaque, still PNGs up to 8 MiB and 1,048,576 pixels with at most 8 bits per channel.
+
+The benchmark times 50 Adam steps at a 192 px content short side with four CPU threads, after loading the model and images and running two warm-up steps. It synchronizes accelerators around timing and writes the final trial's PNG afterward. Use `--trials 6` to record timings for six repetitions in the same process and display their median. With six or more trials, the report shows the observed minimum and maximum as a conservative confidence interval for the median, with at least 95% coverage for independent trials under stable conditions. Host memory is the process lifetime peak through optimization, including setup, and is unavailable on Windows. Device memory is peak PyTorch allocation across trials on CUDA and end-of-run driver allocation on MPS. Compare backend runtimes on the same machine and code revision.
+
+`--report` stores the PNG path relative to the JSON when possible. Keep the PNG alongside the JSON for portable reports. For trusted local JSON that contains absolute paths or paths outside its directory, pass `--allow-external-output` to the report command. See the [community benchmark registry](benchmarks/submissions/README.md) for the dashboard and regression comparisons.
 
 ## Development
 
 ```sh
-python -m pip install . pytest ruff
+python -m pip install . pytest ruff==0.17.8
 python -m pytest -q
 python -m ruff check .
 python -m ruff format --check .
 python -m pip wheel --no-deps .
 ```
 
-GitHub Actions builds and installs the wheel with CPU PyTorch, checks the installed commands outside the checkout, and runs tests, lint, and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
+GitHub Actions builds and installs the wheel, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
 
 ## Releasing
 
 Once the release changes are merged, tag the merged commit with the package version (for example, `v0.1.0`). The tag workflow checks the installed version, runs the test and lint gates, and publishes the tested wheel to GitHub Releases and PyPI. Before the first tag, configure the GitHub `pypi` environment and register a PyPI Trusted Publisher for `euisuh/StyleCraft`, workflow `release.yml`, environment `pypi`. [PyPI first-release setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+
+The release uses the hash-locked wheels in `.github/requirements-release.txt` for Ubuntu x86-64 and Python 3.12. When updating the lock, resolve `.github/requirements-release.in` on that target with `python -m pip install --dry-run --ignore-installed --only-binary=:all: --report resolution.json -r .github/requirements-release.in`. Pin each resolved version (keep the direct URLs for the CPU wheels) and copy its wheel SHA-256 from `download_info.archive_info.hashes`. Verify with `python -m pip install --require-hashes --only-binary=:all: -r .github/requirements-release.txt` in a fresh environment.
 
 [MIT license](LICENSE)

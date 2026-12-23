@@ -7,6 +7,7 @@ from .images import atomic_save
 
 MAX_FRAMES = 120
 MAX_FRAME_PIXELS = 1_048_576
+MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
 def cli(argv=None):
@@ -31,13 +32,20 @@ def cli(argv=None):
     frames = []
     try:
         for path in paths:
-            with Image.open(path, formats=("PNG",)) as image:
-                if image.width * image.height > MAX_FRAME_PIXELS:
+            with path.open("rb") as handle:
+                handle.seek(0, 2)
+                if handle.tell() > MAX_FRAME_BYTES:
                     raise ValueError(
-                        f"{path}: checkpoint exceeds {MAX_FRAME_PIXELS:,} pixels"
+                        f"{path}: checkpoint exceeds {MAX_FRAME_BYTES:,} encoded bytes"
                     )
-                image.thumbnail((480, 480), Image.Resampling.LANCZOS)
-                frame = image.convert("RGB")
+                handle.seek(0)
+                with Image.open(handle, formats=("PNG",)) as image:
+                    if image.width * image.height > MAX_FRAME_PIXELS:
+                        raise ValueError(
+                            f"{path}: checkpoint exceeds {MAX_FRAME_PIXELS:,} pixels"
+                        )
+                    image.thumbnail((480, 480), Image.Resampling.LANCZOS)
+                    frame = image.convert("RGB")
                 frame.info.clear()
                 frames.append(frame)
         canvas = max(
