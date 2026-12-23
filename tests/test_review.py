@@ -1,0 +1,225 @@
+from types import SimpleNamespace
+
+import pytest
+import torch
+from PIL import Image
+from test_core import tiny_model
+from torch import nn
+
+import main
+import progress_gif
+from utils import load_image, save_image, tensor_to_image
+
+
+def test_exif_orientation(tmp_path):
+    path = tmp_path / "photo.png"
+    image = Image.new("RGB", (64, 32), "red")
+    image.paste("blue", (0, 0, 32, 32))
+    exif = image.getexif()
+    exif[0x0112] = 6
+    image.save(path, exif=exif)
+    result = tensor_to_image(load_image(path, size=32))
+    assert result.size == (32, 64)
+    assert result.getpixel((16, 16)) == pytest.approx((0, 0, 255), abs=1)
+    assert result.getpixel((16, 48)) == pytest.approx((255, 0, 0), abs=1)
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "P"])
+def test_transparency_composites_onto_white(tmp_path, mode):
+    path = tmp_path / "transparent.png"
+    image = Image.new("RGBA", (16, 16), (0, 0, 0, 0)).convert(mode)
+    image.save(path)
+    result = tensor_to_image(load_image(path, size=16))
+    assert result.getpixel((0, 0)) == pytest.approx((255, 255, 255), abs=1)
+
+
+def test_failed_encoding_preserves_destination(tmp_path, monkeypatch):
+    output = tmp_path / "result.png"
+    output.write_bytes(b"previous result")
+
+    def fail(_image, handle, **_):
+        handle.write(b"partial encoding")
+        raise OSError("encode failed")
+
+    monkeypatch.setattr(Image.Image, "save", fail)
+    with pytest.raises(OSError, match="encode failed"):
+        save_image(torch.zeros(1, 3, 2, 2), output)
+    assert output.read_bytes() == b"previous result"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_decoder_allowlists(tmp_path, capsys):
+    path = tmp_path / "step-000000.png"
+    Image.new("1", (16, 16)).save(path, format="PPM")
+    with pytest.raises(OSError):
+        load_image(path)
+    Image.new("RGB", (16, 16)).save(path, format="JPEG")
+    with pytest.raises(SystemExit, match="2"):
+        progress_gif.cli([str(tmp_path), str(tmp_path / "out.gif")])
+    assert "cannot identify image" in capsys.readouterr().err
+
+
+def test_gif_samples_and_rejects_oversized_checkpoints(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(progress_gif, "MAX_FRAMES", 3)
+    for index in range(5):
+        Image.new("RGB", (16, 16), (index * 50, 0, 0)).save(
+            tmp_path / f"step-{index:06}.png"
+        )
+    output = tmp_path / "out.gif"
+    progress_gif.cli([str(tmp_path), str(output)])
+    with Image.open(output) as gif:
+        assert gif.n_frames == 3
+        for index, red in enumerate((0, 100, 200)):
+            gif.seek(index)
+            assert gif.convert("RGB").getpixel((0, 0)) == (red, 0, 0)
+
+    Image.new("1", (1025, 1024)).save(tmp_path / "step-000004.png")
+    with pytest.raises(SystemExit, match="2"):
+        progress_gif.cli([str(tmp_path), str(output)])
+    assert "checkpoint exceeds" in capsys.readouterr().err
+
+
+def test_device_priority(monkeypatch):
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert main.resolve_device("auto") == "mps"
+    assert main.resolve_device("cpu") == "cpu"
+    with pytest.raises(ValueError, match="unavailable"):
+        main.resolve_device("cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert main.resolve_device("auto") == "cuda"
+    assert main.resolve_device("mps") == "mps"
+
+
+@pytest.fixture
+def job(tmp_path):
+    source = tmp_path / "input.png"
+    Image.new("RGB", (96, 64), "#336699").save(source)
+    return [str(source), str(source), str(tmp_path / "result.png"), "--device", "cpu"]
+
+
+def test_weight_failure_allows_retry(job, tmp_path, monkeypatch, capsys):
+    def fail(**_):
+        raise RuntimeError("hash mismatch")
+
+    monkeypatch.setattr(main.models, "vgg19", fail)
+    args = [*job, "--size", "32", "--steps", "1", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        main.cli(args)
+    assert "could not load VGG-19 weights: hash mismatch" in capsys.readouterr().err
+    assert not (tmp_path / "result.png.frames").exists()
+    monkeypatch.setattr(
+        main.models, "vgg19", lambda **_: SimpleNamespace(features=tiny_model())
+    )
+    main.cli(args)
+    assert (tmp_path / "result.png").is_file()
+
+
+def test_interrupted_run_removes_initial_checkpoint(job, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        main.models, "vgg19", lambda **_: SimpleNamespace(features=tiny_model())
+    )
+
+    def interrupt(_steps):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(main, "tqdm", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        main.cli([*job, "--size", "32", "--save-every", "1"])
+    assert not (tmp_path / "result.png.frames").exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--seed", "7"], "--seed requires --init noise"),
+        (["--size", "64", "--coarse-size", "64"], "strictly increase"),
+    ],
+)
+def test_incompatible_options(job, options, message, capsys):
+    with pytest.raises(SystemExit, match="2"):
+        main.cli([*job, *options])
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("optimizer_name", ["adam", "lbfgs"])
+def test_content_loss_reduces_error(optimizer_name):
+    model = nn.Sequential(*(nn.Identity() for _ in range(30)))
+    content = torch.zeros(1, 3, 8, 8)
+    initial = torch.ones_like(content)
+    result = main.stylize(
+        content,
+        content,
+        model,
+        initial=initial,
+        style_weight=0,
+        steps=3,
+        lr=0.5,
+        optimizer_name=optimizer_name,
+    )
+    assert result.square().mean() < initial.square().mean()
+
+
+def test_multiresolution_warm_start_and_checkpoints(job, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        main.models, "vgg19", lambda **_: SimpleNamespace(features=tiny_model())
+    )
+    original = main.stylize
+    starts = []
+    results = []
+
+    def observe(content, style, model, **kwargs):
+        starts.append(kwargs["initial"])
+        results.append(original(content, style, model, **kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(main, "stylize", observe)
+    main.cli(
+        [
+            *job,
+            "--coarse-size",
+            "32",
+            "--size",
+            "64",
+            "--steps",
+            "1",
+            "--optimizer",
+            "lbfgs",
+            "--tv-weight",
+            "0.1",
+            "--save-every",
+            "3",
+        ]
+    )
+    assert starts[0] is None
+    torch.testing.assert_close(
+        starts[1],
+        torch.nn.functional.interpolate(
+            results[0],
+            size=(64, 96),
+            mode="bilinear",
+            align_corners=False,
+        ),
+    )
+    frames = tmp_path / "result.png.frames"
+    assert sorted(path.name for path in frames.iterdir()) == [
+        "step-000000.png",
+        "step-000001.png",
+        "step-000002.png",
+    ]
+    with Image.open(tmp_path / "result.png") as image:
+        assert image.size == (96, 64)
+
+
+def test_vgg_feature_indices_and_shapes():
+    model = main.models.vgg19(weights=None).features.eval()
+    assert all(isinstance(model[index], nn.ReLU) for index in main.LAYERS)
+    with torch.no_grad():
+        features = main.get_features(torch.zeros(1, 3, 32, 48), model)
+    assert [tuple(feature.shape) for feature in features.values()] == [
+        (1, 64, 32, 48),
+        (1, 128, 16, 24),
+        (1, 256, 8, 12),
+        (1, 512, 4, 6),
+        (1, 512, 2, 3),
+    ]

@@ -3,6 +3,9 @@ from pathlib import Path
 
 from PIL import Image
 
+MAX_FRAMES = 120
+MAX_FRAME_PIXELS = 1_048_576
+
 
 def cli(argv=None):
     parser = argparse.ArgumentParser(description="Animate StyleCraft PNG checkpoints")
@@ -10,21 +13,37 @@ def cli(argv=None):
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
 
-    paths = [path for path in args.frames.glob("step-*.png") if path.stem[5:].isdecimal()]
+    paths = [
+        path for path in args.frames.glob("step-*.png") if path.stem[5:].isdecimal()
+    ]
     paths.sort(key=lambda path: int(path.stem[5:]))
     if not paths:
         parser.error(f"no checkpoint PNGs in {args.frames}")
     if args.output.suffix.lower() != ".gif" or not args.output.parent.is_dir():
         parser.error("output must be a .gif file in an existing directory")
 
+    if len(paths) > MAX_FRAMES:
+        last = len(paths) - 1
+        paths = [paths[index * last // (MAX_FRAMES - 1)] for index in range(MAX_FRAMES)]
+
     frames = []
-    for path in paths:
-        with Image.open(path) as image:
-            image.thumbnail((480, 480), Image.Resampling.LANCZOS)
-            frames.append(image.convert("P", palette=Image.Palette.ADAPTIVE))
+    try:
+        for path in paths:
+            with Image.open(path, formats=("PNG",)) as image:
+                if image.width * image.height > MAX_FRAME_PIXELS:
+                    raise ValueError(
+                        f"{path}: checkpoint exceeds {MAX_FRAME_PIXELS:,} pixels"
+                    )
+                image.thumbnail((480, 480), Image.Resampling.LANCZOS)
+                frames.append(image.convert("RGB").quantize())
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        parser.error(str(error))
     frames[0].save(
-        args.output, save_all=True, append_images=frames[1:],
-        duration=[180] * (len(frames) - 1) + [1200], loop=0,
+        args.output,
+        save_all=True,
+        append_images=frames[1:],
+        duration=[180] * (len(frames) - 1) + [1200],
+        loop=0,
     )
 
 

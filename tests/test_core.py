@@ -22,11 +22,15 @@ def test_rgb_round_trip_and_clipping(tmp_path):
     save_image(tensor, output)
     with Image.open(output) as image:
         for index, expected in enumerate(colors):
-            assert image.getpixel((index % 2, index // 2)) == pytest.approx(expected, abs=2)
+            assert image.getpixel((index % 2, index // 2)) == pytest.approx(
+                expected, abs=2
+            )
 
     values = torch.tensor([-1.5, 0.5, 2.0]).view(3, 1, 1)
     mean, std = normalization_stats(values)
-    assert tensor_to_image(((values - mean) / std).requires_grad_()).getpixel((0, 0)) == (0, 127, 255)
+    assert tensor_to_image(((values - mean) / std).requires_grad_()).getpixel(
+        (0, 0)
+    ) == (0, 127, 255)
 
 
 def test_gram_matrix():
@@ -54,7 +58,10 @@ def test_two_steps_reduce_loss_without_model_gradients():
 
     target = main.stylize(content, style, model, steps=2)
     assert loss(target) < loss(content)
-    assert all(parameter.grad is None and not parameter.requires_grad for parameter in model.parameters())
+    assert all(
+        parameter.grad is None and not parameter.requires_grad
+        for parameter in model.parameters()
+    )
     target = main.stylize(content, style, model, steps=2, lr=100)
     mean, std = normalization_stats(target)
     rgb = target * std + mean
@@ -63,20 +70,38 @@ def test_two_steps_reduce_loss_without_model_gradients():
 
 def test_cpu_cli_and_progress_gif(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(main.models, "vgg19", lambda *, weights: SimpleNamespace(features=tiny_model()))
+    monkeypatch.setattr(
+        main.models, "vgg19", lambda *, weights: SimpleNamespace(features=tiny_model())
+    )
     output = tmp_path / "out.png"
-    inputs = ["assets/newjeans-omg.jpeg", "assets/les-demoiselles-davignon.jpeg"]
-    options = ["--iters", "2", "--size", "64", "--init", "noise", "--seed", "7"]
+    inputs = ["assets/blue-marble.jpeg", "assets/starry-night.jpeg"]
+    options = [
+        "--device",
+        "cpu",
+        "--iters",
+        "2",
+        "--size",
+        "64",
+        "--init",
+        "noise",
+        "--seed",
+        "7",
+    ]
     main.cli([*inputs, str(output), *options, "--save-every", "3"])
     replay = tmp_path / "replay.png"
     main.cli([*inputs, str(replay), *options])
     assert replay.read_bytes() == output.read_bytes()
     with Image.open(output) as result:
         assert min(result.size) == 64
-        assert all(low < high and low < 250 and high > 5 for low, high in result.getextrema())
+        assert all(
+            low < high and low < 250 and high > 5 for low, high in result.getextrema()
+        )
 
     frames = tmp_path / "out.png.frames"
-    assert sorted(path.name for path in frames.iterdir()) == ["step-000000.png", "step-000002.png"]
+    assert sorted(path.name for path in frames.iterdir()) == [
+        "step-000000.png",
+        "step-000002.png",
+    ]
     assert (frames / "step-000002.png").read_bytes() == output.read_bytes()
     animation = tmp_path / "progress.gif"
     gif_cli([str(frames), str(animation)])
@@ -89,6 +114,8 @@ def test_cpu_cli_and_progress_gif(tmp_path, monkeypatch):
     [
         ("missing.png", "style.png", "out.png", "input image does not exist"),
         ("content.png", "style.png", "out.xyz", "unsupported output extension"),
+        ("content.png", "style.png", "out.xbm", "unsupported output extension"),
+        ("content.png", "style.png", "out.msp", "unsupported output extension"),
         ("content.png", "style.png", "missing/out.png", "existing directory"),
         ("content.png", "style.png", "content.png", "overwrite input"),
         ("skinny.png", "style.png", "out.png", "resized image exceeds"),
@@ -97,14 +124,25 @@ def test_cpu_cli_and_progress_gif(tmp_path, monkeypatch):
     ],
 )
 def test_cli_rejects_invalid_jobs_before_loading_model(
-    tmp_path, monkeypatch, capsys, content, style, output, error,
+    tmp_path,
+    monkeypatch,
+    capsys,
+    content,
+    style,
+    output,
+    error,
 ):
     for name, size in [
-        ("content.png", (64, 64)), ("style.png", (64, 64)),
-        ("skinny.png", (1, 1024)), ("small.png", (63, 100)), ("large.png", (4001, 4000)),
+        ("content.png", (64, 64)),
+        ("style.png", (64, 64)),
+        ("skinny.png", (1, 1024)),
+        ("small.png", (63, 100)),
+        ("large.png", (4001, 4000)),
     ]:
         Image.new("1", size).save(tmp_path / name)
-    monkeypatch.setattr(main.models, "vgg19", lambda **_: pytest.fail("loaded model before validation"))
+    monkeypatch.setattr(
+        main.models, "vgg19", lambda **_: pytest.fail("loaded model before validation")
+    )
     with pytest.raises(SystemExit) as exc:
         main.cli([str(tmp_path / name) for name in (content, style, output)])
     assert exc.value.code == 2
