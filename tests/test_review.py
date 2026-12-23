@@ -82,6 +82,21 @@ def test_gif_samples_and_rejects_oversized_checkpoints(tmp_path, monkeypatch, ca
     assert "checkpoint exceeds" in capsys.readouterr().err
 
 
+def test_gif_encoded_limit_precedes_decoder(tmp_path, monkeypatch, capsys):
+    from PIL.PngImagePlugin import PngInfo
+
+    metadata = PngInfo()
+    metadata.add_text("Comment", "x" * 1024)
+    Image.new("RGB", (16, 16)).save(tmp_path / "step-000000.png", pnginfo=metadata)
+    monkeypatch.setattr(progress_gif, "MAX_FRAME_BYTES", 1024)
+    monkeypatch.setattr(Image, "open", lambda *_, **__: pytest.fail("opened decoder"))
+    output = tmp_path / "out.gif"
+    with pytest.raises(SystemExit, match="2"):
+        progress_gif.cli([str(tmp_path), str(output)])
+    assert "checkpoint exceeds 1,024 encoded bytes" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_device_priority(monkeypatch):
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -260,6 +275,29 @@ def test_encoded_input_limit_precedes_decoder(tmp_path, monkeypatch):
     monkeypatch.setattr(Image, "open", lambda *_, **__: pytest.fail("opened decoder"))
     with pytest.raises(ValueError, match="encoded bytes"):
         load_image(path)
+
+
+@pytest.mark.parametrize("chunk", [b"VP8 ", b"VP8L", b"VP8X"])
+def test_webp_pixel_limit_precedes_decoder(tmp_path, monkeypatch, chunk):
+    from stylecraft import images
+
+    path = tmp_path / "input.dat"
+    image = Image.new("RGB", (32, 24), "red")
+    if chunk == b"VP8X":
+        image.save(
+            path,
+            format="WEBP",
+            save_all=True,
+            append_images=[Image.new("RGB", image.size, "blue")],
+        )
+    else:
+        image.save(path, format="WEBP", lossless=chunk == b"VP8L")
+    assert path.read_bytes()[12:16] == chunk
+    assert load_image(path, size=24).shape[-2:] == (24, 32)
+    monkeypatch.setattr(images, "MAX_INPUT_PIXELS", 767)
+    monkeypatch.setattr(Image, "open", lambda *_, **__: pytest.fail("opened decoder"))
+    with pytest.raises(ValueError, match="input exceeds 767 pixels"):
+        load_image(path, size=24)
 
 
 def test_cached_weights_are_checked_before_loading(monkeypatch, tmp_path):
@@ -460,7 +498,8 @@ def test_benchmark_emits_metrics(tmp_path, monkeypatch, capsys):
 
     pytest.importorskip("resource")
 
-    from benchmarks import compare
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import compare
 
     monkeypatch.setattr(cli, "load_model", tiny_model)
     output = tmp_path / "benchmark.png"
@@ -472,6 +511,38 @@ def test_benchmark_emits_metrics(tmp_path, monkeypatch, capsys):
     assert report["output"] == str(output)
     with Image.open(output) as image:
         assert min(image.size) == 192
+
+
+def test_benchmark_report_compares_outputs(tmp_path, monkeypatch, capsys):
+    import json
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import report
+
+    monkeypatch.chdir(tmp_path)
+    for device, color in (("cpu", "black"), ("mps", "white")):
+        output = f"{device} preview.png"
+        Image.new("RGB", (16, 16), color).save(output)
+        Path(f"{device}.json").write_text(
+            json.dumps(
+                {
+                    "device": device,
+                    "hardware": "<hardware>",
+                    "platform": "test platform",
+                    "torch": "2.10.0",
+                    "seconds": 1.25,
+                    "peak_host_mib": 123.5,
+                    "output": output,
+                }
+            ),
+            encoding="utf-8",
+        )
+    report.main(["cpu.json", "mps.json"])
+    dashboard = capsys.readouterr().out
+    assert '<td>1.0000<td><img src="cpu%20preview.png"' in dashboard
+    assert '<td>0.0001<td><img src="mps%20preview.png"' in dashboard
+    assert "&lt;hardware&gt;" in dashboard
+    assert "<td>1.250<td>123.5" in dashboard
 
 
 def test_backend_error_removes_partial_run(job, tmp_path, monkeypatch, capsys):

@@ -57,7 +57,7 @@ The first run downloads the ImageNet VGG-19 weights (about 548 MB). StyleCraft v
 - Use `--preserve-color` to transfer luminance texture while keeping the content image’s colors. For example, run `stylecraft content.jpg style.jpg result.png --preserve-color`.
 - Use `--init noise --seed 7` to repeat the noise initialization. The default starts from the content image.
 
-Each resized short side must be 16–1024 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data, 16 million pixels before resize and 1,048,576 pixels after resize. For a large or very wide image, reduce the requested size or crop the source.
+Each resized short side must be 16–1024 px. The maximum depends on aspect ratio because the resized image must also fit within 1,048,576 pixels. A square can use 1024 px, while a 4:3 image can use up to 887 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data and 16 million pixels before resize.
 
 Inputs can be PNG, JPEG, WebP, BMP, GIF, or TIFF. Animated or multi-page inputs use the first frame. StyleCraft applies EXIF orientation and composites transparency onto white before resizing. Unsigned 16-bit grayscale uses the full 0–65,535 range. Signed integer and float grayscale scale against the image peak, with a minimum white point of 255 and 1.0, respectively. Negative values map to black. Output can be PNG, JPEG, WebP, BMP, or TIFF. JPEG and WebP also limit each side to 65,500 and 16,383 pixels, respectively.
 
@@ -87,7 +87,7 @@ stylecraft assets/blue-marble.jpeg assets/starry-night.jpeg \
 stylecraft-gif result.jpeg.frames progress.gif
 ```
 
-`--save-every` writes the initial state, every Nth step, and the final state as PNGs to a new directory next to the output. Use a fresh output name to keep an earlier run's frames. The GIF script sorts checkpoints by step and fits them onto a shared canvas within 480 × 480 px. It accepts PNG checkpoints up to 1,048,576 pixels each and evenly samples up to 120 frames, retaining the first and last. Multi-resolution runs include the last checkpoint of each stage.
+`--save-every` writes the initial state, every Nth step, and the final state as PNGs to a new directory next to the output. Use a fresh output name to keep an earlier run's frames. The GIF script sorts checkpoints by step and fits them onto a shared canvas within 480 × 480 px. Each PNG checkpoint can contain up to 8 MiB of encoded data and 1,048,576 pixels. The script evenly samples up to 120 frames, retaining the first and last. Multi-resolution runs include the last checkpoint of each stage.
 
 ## Method
 
@@ -117,24 +117,27 @@ For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_im
 From a local checkout on Linux or macOS, run the bundled demo once to cache the VGG-19 weights. Then run each available backend in a separate process with the same settings.
 
 ```sh
-python -m benchmarks.compare cpu cpu.png
-python -m benchmarks.compare cuda cuda.png
-python -m benchmarks.compare mps mps.png
+python -m benchmarks.compare cpu cpu.png > cpu.json
+python -m benchmarks.compare cuda cuda.png > cuda.json
+python -m benchmarks.compare mps mps.png > mps.json
+python -m benchmarks.report cpu.json cuda.json mps.json > benchmark.html
 ```
 
-Each run uses 50 Adam steps at a 192 px short side and reports wall time and peak host process memory as JSON. Wall time includes model loading, optimization, and PNG export. Peak host memory excludes dedicated GPU memory. Compare the saved PNGs side by side for visual quality. Use the same machine and cached weights when comparing backends. One cached run on Apple Silicon with PyTorch 2.10.0 measured 7.47 s and 1,357 MiB peak host memory on CPU.
+Include only the available backends. Open `benchmark.html` locally to compare the output previews, timing, memory, and luminance [SSIM](https://ece.uwaterloo.ca/~z70wang/publications/ssim.pdf) using uniform 8 × 8 windows. The first JSON file supplies the reference. A score of 1 means identical luminance, and lower scores indicate more drift from the reference. Keep each PNG with its JSON and generate the HTML in your working directory so the preview links resolve.
+
+Each run uses 50 Adam steps at a 192 px short side. Wall time includes model loading, optimization, and PNG export. Peak host memory excludes dedicated GPU memory. Use the same code revision and cached weights for every run. Compare runtimes on the same machine when measuring backend speed. One cached run on Apple Silicon with PyTorch 2.10.0 measured 7.47 s and 1,357 MiB peak host memory on CPU.
 
 ## Development
 
 ```sh
-python -m pip install . pytest ruff
+python -m pip install . pytest ruff==0.17.8
 python -m pytest -q
 python -m ruff check .
 python -m ruff format --check .
 python -m pip wheel --no-deps .
 ```
 
-GitHub Actions builds and installs the wheel with CPU PyTorch, checks the installed commands outside the checkout, and runs tests, lint, and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
+GitHub Actions builds and installs the wheel with CPU PyTorch, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
 
 ## Releasing
 
