@@ -1,3 +1,4 @@
+import math
 from contextlib import nullcontext
 
 import torch
@@ -27,6 +28,19 @@ def gram_matrix(tensor):
     return (flat @ flat.T) / (channels * height * width)
 
 
+def validate_optimization(steps, lr, init, optimizer_name, weights):
+    if init not in ("content", "noise"):
+        raise ValueError("init must be content or noise")
+    if optimizer_name not in ("adam", "lbfgs"):
+        raise ValueError("optimizer_name must be adam or lbfgs")
+    if not isinstance(steps, int) or steps < 1:
+        raise ValueError("--steps must be a positive integer")
+    if lr is not None and not 0 < lr <= torch.finfo(torch.float32).max:
+        raise ValueError("--lr must be finite, positive, and fit in float32")
+    if any(not math.isfinite(weight) or weight < 0 for weight in weights):
+        raise ValueError("loss weights must be finite and non-negative")
+
+
 def stylize(
     content,
     style,
@@ -47,12 +61,17 @@ def stylize(
     preserve_color=False,
     progress=True,
 ):
+    validate_optimization(
+        steps, lr, init, optimizer_name, (content_weight, style_weight, tv_weight)
+    )
     if (
         content.shape[0] != 1
         or style.shape[0] != 1
         or (initial is not None and initial.shape[0] != 1)
     ):
         raise ValueError("stylize requires batch size 1")
+    if initial is not None and initial.shape != content.shape:
+        raise ValueError("initial must match the content tensor shape")
     if frames is not None and (save_every is None or save_every < 1):
         raise ValueError("frames requires a positive save_every")
     if lr is None:

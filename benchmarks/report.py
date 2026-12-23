@@ -12,10 +12,23 @@ import torch
 from PIL import Image
 from torch.nn.functional import avg_pool2d
 
+from stylecraft.images import MAX_RESIZED_PIXELS
+
+MAX_PNG_BYTES = 8 * 1024 * 1024
+
 
 def read_luma(path):
-    with Image.open(path, formats=("PNG",)) as image:
-        return torch.from_numpy(np.array(image.convert("L"), dtype=np.float64)) / 255
+    with Path(path).open("rb") as handle:
+        handle.seek(0, 2)
+        if handle.tell() > MAX_PNG_BYTES:
+            raise ValueError(f"{path}: PNG exceeds {MAX_PNG_BYTES:,} encoded bytes")
+        handle.seek(0)
+        with Image.open(handle, formats=("PNG",)) as image:
+            if image.width * image.height > MAX_RESIZED_PIXELS:
+                raise ValueError(f"{path}: PNG exceeds {MAX_RESIZED_PIXELS:,} pixels")
+            return (
+                torch.from_numpy(np.array(image.convert("L"), dtype=np.float64)) / 255
+            )
 
 
 def structural_similarity(reference, result):
@@ -53,7 +66,13 @@ def main(argv=None):
                 f"<td>{run['seconds']:.3f}<td>{run['peak_host_mib']:.1f}"
                 f'<td>{score:.4f}<td><img src="{preview_url}" alt="Stylized output">'
             )
-    except (OSError, KeyError, ValueError, TypeError) as error:
+    except (
+        OSError,
+        KeyError,
+        ValueError,
+        TypeError,
+        Image.DecompressionBombError,
+    ) as error:
         parser.error(f"{path}: {error}")
 
     print(

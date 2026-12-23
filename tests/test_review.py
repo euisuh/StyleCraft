@@ -378,7 +378,8 @@ def test_oom_removes_partial_run(job, tmp_path, monkeypatch, capsys):
     assert not (tmp_path / "result.png.frames").exists()
 
 
-def test_preserve_color_exports_content_chroma(job, tmp_path, monkeypatch):
+@pytest.mark.parametrize("stages", [[], ["--coarse-size", "32", "--size", "64"]])
+def test_preserve_color_exports_content_chroma(job, tmp_path, monkeypatch, stages):
     style = tmp_path / "style.png"
     Image.new("RGB", (64, 64), (235, 220, 190)).save(style)
     job[1] = str(style)
@@ -397,6 +398,7 @@ def test_preserve_color_exports_content_chroma(job, tmp_path, monkeypatch):
             "--preserve-color",
             "--save-every",
             "1",
+            *stages,
         ]
     )
     for output in (
@@ -513,6 +515,57 @@ def test_benchmark_emits_metrics(tmp_path, monkeypatch, capsys):
         assert min(image.size) == 192
 
 
+def test_benchmark_reports_work_from_nested_and_moved_directories(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import compare
+    import report
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        compare,
+        "transfer",
+        lambda _, __, output, **kwargs: Image.new("RGB", (16, 16)).save(output),
+    )
+    run = Path("run")
+    run.mkdir()
+    compare.main(["cpu", "run/cpu.png"])
+    redirected = run / "redirected.json"
+    redirected.write_text(capsys.readouterr().out, encoding="utf-8")
+    report.main([str(redirected)])
+    assert '<td>1.0000<td><img src="run/cpu.png"' in capsys.readouterr().out
+
+    compare.main(
+        ["cpu", "run/cpu.png", "--report", "run/cpu.json", "--hardware", "Test CPU"]
+    )
+    metadata = json.loads((run / "cpu.json").read_text(encoding="utf-8"))
+    assert metadata["output"] == "cpu.png"
+    assert metadata["hardware"] == "Test CPU"
+    run.rename("moved")
+    report.main(["moved/cpu.json"])
+    assert '<td>1.0000<td><img src="moved/cpu.png"' in capsys.readouterr().out
+
+
+def test_benchmark_report_bounds_png_before_decode(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    import report
+
+    png = tmp_path / "result.png"
+    Image.new("RGB", (1025, 1024)).save(png)
+    monkeypatch.setattr(
+        Image.Image, "convert", lambda *_, **__: pytest.fail("decoded PNG")
+    )
+    with pytest.raises(ValueError, match="exceeds 1,048,576 pixels"):
+        report.read_luma(png)
+    monkeypatch.setattr(report, "MAX_PNG_BYTES", png.stat().st_size - 1)
+    monkeypatch.setattr(Image, "open", lambda *_, **__: pytest.fail("opened decoder"))
+    with pytest.raises(ValueError, match="encoded bytes"):
+        report.read_luma(png)
+
+
 def test_benchmark_report_compares_outputs(tmp_path, monkeypatch, capsys):
     import json
 
@@ -554,8 +607,20 @@ def test_backend_error_removes_partial_run(job, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "stylize", fail)
     with pytest.raises(SystemExit, match="2"):
         cli.cli([*job, "--size", "32", "--save-every", "1"])
-    assert "cpu backend error: simulated backend failure" in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert "cpu backend error: simulated backend failure" in message
+    assert "Try --device cpu" not in message
     assert not (tmp_path / "result.png.frames").exists()
+
+
+def test_decoder_error_keeps_its_message(job, monkeypatch, capsys):
+    def fail(*_, **__):
+        raise RuntimeError("decoder failure")
+
+    monkeypatch.setattr(cli, "load_image", fail)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(job)
+    assert capsys.readouterr().err.endswith("error: decoder failure\n")
 
 
 def test_stylize_validates_tensor_batch_and_checkpoint_interval(tmp_path):
@@ -564,3 +629,38 @@ def test_stylize_validates_tensor_batch_and_checkpoint_interval(tmp_path):
         core.stylize(image, image.repeat(2, 1, 1, 1), None)
     with pytest.raises(ValueError, match="positive save_every"):
         core.stylize(image, image, None, frames=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"steps": 0}, "steps"),
+        ({"lr": -1}, "lr"),
+        ({"init": "other"}, "init"),
+        ({"optimizer_name": "sgd"}, "optimizer_name"),
+        ({"style_weight": float("inf")}, "loss weights"),
+        ({"initial": torch.zeros(1, 3, 8, 9)}, "content tensor shape"),
+    ],
+)
+def test_stylize_rejects_invalid_optimization_options(options, message):
+    image = torch.zeros(1, 3, 8, 8)
+    with pytest.raises(ValueError, match=message):
+        core.stylize(image, image, None, **options)
+
+
+def test_late_divergence_preserves_checkpoints(job, tmp_path, monkeypatch):
+    def fail_second_stage(*args, **kwargs):
+        if kwargs["step_offset"]:
+            raise ValueError("optimization diverged")
+        return core.stylize(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(cli, "stylize", fail_second_stage)
+    frames = tmp_path / "result.png.frames"
+    with pytest.raises(ValueError, match="Checkpoints saved in") as error:
+        cli.transfer(
+            *job[:3], device="cpu", size=64, coarse_sizes=(32,), steps=1, save_every=1
+        )
+    assert str(frames) in str(error.value)
+    assert (frames / "step-000001.png").is_file()
+    assert not (tmp_path / "result.png").exists()

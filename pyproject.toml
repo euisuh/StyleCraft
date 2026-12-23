@@ -7,7 +7,7 @@ name = "stylecraft"
 version = "0.1.0"
 description = "Neural style transfer with PyTorch and VGG-19"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 dynamic = ["dependencies"]
 

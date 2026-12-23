@@ -16,7 +16,7 @@ Both samples use `--size 192 --steps 150`. The left result uses the default loss
 
 ## Install
 
-Use Python 3.10 or newer. CI runs on Python 3.10, 3.12, and 3.13.
+Use Python 3.11 or newer. CI runs Python 3.11–3.13 on Linux and Python 3.12 on macOS.
 
 ```sh
 python -m pip install git+https://github.com/euisuh/StyleCraft
@@ -117,15 +117,17 @@ For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_im
 From a local checkout on Linux or macOS, run the bundled demo once to cache the VGG-19 weights. Then run each available backend in a separate process with the same settings.
 
 ```sh
-python -m benchmarks.compare cpu cpu.png > cpu.json
-python -m benchmarks.compare cuda cuda.png > cuda.json
-python -m benchmarks.compare mps mps.png > mps.json
+python -m benchmarks.compare cpu cpu.png --report cpu.json
+python -m benchmarks.compare cuda cuda.png --report cuda.json
+python -m benchmarks.compare mps mps.png --report mps.json
 python -m benchmarks.report cpu.json cuda.json mps.json > benchmark.html
 ```
 
-Include only the available backends. Open `benchmark.html` locally to compare the output previews, timing, memory, and luminance [SSIM](https://ece.uwaterloo.ca/~z70wang/publications/ssim.pdf) using uniform 8 × 8 windows. The first JSON file supplies the reference. A score of 1 means identical luminance, and lower scores indicate more drift from the reference. Keep each PNG with its JSON and generate the HTML in your working directory so the preview links resolve.
+Include only the available backends. Open `benchmark.html` locally to compare the output previews, timing, memory, and luminance [SSIM](https://ece.uwaterloo.ca/~z70wang/publications/ssim.pdf) using uniform 8 × 8 windows. The first JSON file supplies the reference. A score of 1 means identical luminance, and lower scores indicate more drift from the reference. Generate the HTML in your working directory so the preview links resolve. Reports accept PNGs up to 8 MiB and 1,048,576 pixels.
 
 Each run uses 50 Adam steps at a 192 px short side. Wall time includes model loading, optimization, and PNG export. Peak host memory excludes dedicated GPU memory. Use the same code revision and cached weights for every run. Compare runtimes on the same machine when measuring backend speed. One cached run on Apple Silicon with PyTorch 2.10.0 measured 7.47 s and 1,357 MiB peak host memory on CPU.
+
+See the [community benchmark registry](benchmarks/submissions/README.md) for how to submit a run and compare it with other hardware. `--report` stores the PNG path relative to the JSON so both files can move together. Without `--report`, the command prints JSON with an absolute PNG path for shell redirection.
 
 ## Development
 
@@ -137,10 +139,12 @@ python -m ruff format --check .
 python -m pip wheel --no-deps .
 ```
 
-GitHub Actions builds and installs the wheel with CPU PyTorch, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
+GitHub Actions builds and installs the wheel, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
 
 ## Releasing
 
 Once the release changes are merged, tag the merged commit with the package version (for example, `v0.1.0`). The tag workflow checks the installed version, runs the test and lint gates, and publishes the tested wheel to GitHub Releases and PyPI. Before the first tag, configure the GitHub `pypi` environment and register a PyPI Trusted Publisher for `euisuh/StyleCraft`, workflow `release.yml`, environment `pypi`. [PyPI first-release setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+
+The release uses the hash-locked wheels in `.github/requirements-release.txt` for Ubuntu x86-64 and Python 3.12. When updating the lock, resolve `.github/requirements-release.in` on that target with `python -m pip install --dry-run --ignore-installed --only-binary=:all: --report resolution.json -r .github/requirements-release.in`. Pin each resolved version (keep the direct URLs for the CPU wheels) and copy its wheel SHA-256 from `download_info.archive_info.hashes`. Verify with `python -m pip install --require-hashes --only-binary=:all: -r .github/requirements-release.txt` in a fresh environment.
 
 [MIT license](LICENSE)
