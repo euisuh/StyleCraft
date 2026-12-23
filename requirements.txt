@@ -2,3 +2,4 @@ torch>=2.6,<3
 torchvision>=0.21
 tqdm
 pillow>=12.2
+numpy

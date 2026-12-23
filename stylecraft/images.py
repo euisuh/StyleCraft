@@ -2,6 +2,7 @@ from pathlib import Path
 from stat import S_IMODE
 from tempfile import TemporaryDirectory
 
+import numpy as np
 from PIL import Image, ImageOps
 from torchvision import transforms
 
@@ -47,6 +48,25 @@ def _decode_image(handle, image_path, size, min_side):
             raise ValueError(
                 f"{image_path}: resized image exceeds {MAX_RESIZED_PIXELS:,} pixels; reduce the size"
             )
+        if image.mode in ("I;16", "I;16B", "I;16L", "I;16N", "I", "F"):
+            pixels = np.asarray(image, dtype=np.float64)
+            if not np.isfinite(pixels).all():
+                raise ValueError(f"{image_path}: grayscale intensities must be finite")
+            if image.mode.startswith("I;16"):
+                white = 65535
+            else:
+                white = max(1 if image.mode == "F" else 255, pixels.max())
+            gray = (np.clip(pixels / white, 0, 1) * 255).round().astype(np.uint8)
+            if "transparency" in image.info:
+                rgba = Image.fromarray(gray).convert("RGBA")
+                rgba.putalpha(
+                    Image.fromarray(
+                        (pixels != image.info["transparency"]).astype(np.uint8) * 255
+                    )
+                )
+                image = rgba
+            else:
+                image = Image.fromarray(gray)
         if (
             any(band.lower() == "a" for band in image.getbands())
             or "transparency" in image.info

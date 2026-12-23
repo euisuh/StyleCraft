@@ -10,6 +10,7 @@ from torch import nn
 
 from stylecraft import cli, core
 from stylecraft import gif as progress_gif
+from stylecraft import model as vgg_model
 from stylecraft.images import load_image, save_image, tensor_to_image
 
 
@@ -130,6 +131,7 @@ def test_interrupted_run_removes_initial_checkpoint(job, tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("options", "message"),
     [
+        (["--lr", "1e100"], "fit in float32"),
         (["--seed", "7"], "--seed requires --init noise"),
         (["--size", "64", "--coarse-size", "64"], "strictly increase"),
     ],
@@ -220,7 +222,7 @@ def test_multiresolution_warm_start_and_checkpoints(job, tmp_path, monkeypatch):
 
 
 def test_vgg_feature_indices_and_shapes():
-    model = cli.models.vgg19(weights=None).features.eval()
+    model = vgg_model.models.vgg19(weights=None).features.eval()
     assert all(isinstance(model[index], nn.ReLU) for index in core.LAYERS)
     with torch.no_grad():
         features = core.get_features(torch.zeros(1, 3, 32, 48), model)
@@ -367,3 +369,127 @@ def test_preserve_color_exports_content_chroma(job, tmp_path, monkeypatch):
             assert image.getextrema()[0][0] < image.getextrema()[0][1]
             for red, green, blue in image.get_flattened_data():
                 assert (green - red, blue - red) == pytest.approx((51, 102), abs=1)
+
+
+def test_16bit_grayscale_png_preserves_midtones(tmp_path):
+    path = tmp_path / "16bit.png"
+    Image.new("I;16", (16, 16), 32768).save(path)
+    result = tensor_to_image(load_image(path, size=16))
+    assert result.getpixel((0, 0)) == pytest.approx((128, 128, 128), abs=1)
+
+
+@pytest.mark.parametrize(("mode", "white"), [("I", 1000), ("F", 1.0), ("F", 10.0)])
+def test_tiff_grayscale_preserves_midtones(tmp_path, mode, white):
+    path = tmp_path / "grayscale.tiff"
+    image = Image.new(mode, (16, 16), white)
+    image.paste(white / 2 if mode == "F" else white // 2, (0, 0, 8, 16))
+    image.save(path)
+    result = tensor_to_image(load_image(path, size=16))
+    assert result.getpixel((0, 0)) == pytest.approx((128, 128, 128), abs=1)
+    assert result.getpixel((15, 15)) == pytest.approx((255, 255, 255), abs=1)
+
+
+def test_gif_drops_checkpoint_metadata(tmp_path):
+    from PIL.PngImagePlugin import PngInfo
+
+    metadata = PngInfo()
+    metadata.add_text("comment", "private checkpoint comment")
+    for step, color in enumerate(("red", "blue")):
+        Image.new("RGB", (16, 16), color).save(
+            tmp_path / f"step-{step:06d}.png", pnginfo=metadata
+        )
+    output = tmp_path / "result.gif"
+    progress_gif.cli([str(tmp_path), str(output)])
+    with Image.open(output) as gif:
+        assert gif.n_frames == 2
+        for frame in range(gif.n_frames):
+            gif.seek(frame)
+            assert "comment" not in gif.info
+
+
+def test_transfer_matches_cli(job, tmp_path, monkeypatch, capsys):
+    from stylecraft import transfer
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    output = tmp_path / "api.png"
+    assert (
+        transfer(
+            *job[:2],
+            output,
+            device="cpu",
+            size=64,
+            coarse_sizes=(32,),
+            steps=1,
+            preserve_color=True,
+            save_every=2,
+            optimizer_name="lbfgs",
+        )
+        == output
+    )
+    cli.cli(
+        [
+            *job,
+            "--size",
+            "64",
+            "--coarse-size",
+            "32",
+            "--steps",
+            "1",
+            "--preserve-color",
+            "--save-every",
+            "2",
+            "--optimizer",
+            "lbfgs",
+            "--lr",
+            "1",
+            "--quiet",
+        ]
+    )
+    assert output.read_bytes() == Path(job[2]).read_bytes()
+    frames = tmp_path / "api.png.frames"
+    assert sorted(path.name for path in frames.iterdir()) == [
+        "step-000000.png",
+        "step-000001.png",
+        "step-000002.png",
+    ]
+    assert capsys.readouterr().err == ""
+
+
+def test_benchmark_emits_metrics(tmp_path, monkeypatch, capsys):
+    import json
+
+    pytest.importorskip("resource")
+
+    from benchmarks import compare
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    output = tmp_path / "benchmark.png"
+    compare.main(["cpu", str(output)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["device"] == "cpu"
+    assert report["seconds"] >= 0
+    assert report["peak_host_mib"] > 0
+    assert report["output"] == str(output)
+    with Image.open(output) as image:
+        assert min(image.size) == 192
+
+
+def test_backend_error_removes_partial_run(job, tmp_path, monkeypatch, capsys):
+    def fail(*_, frames, **__):
+        (frames / "step-000001.png").touch()
+        raise RuntimeError("simulated backend failure")
+
+    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(cli, "stylize", fail)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32", "--save-every", "1"])
+    assert "cpu backend error: simulated backend failure" in capsys.readouterr().err
+    assert not (tmp_path / "result.png.frames").exists()
+
+
+def test_stylize_validates_tensor_batch_and_checkpoint_interval(tmp_path):
+    image = torch.zeros(1, 3, 8, 8)
+    with pytest.raises(ValueError, match="batch size 1"):
+        core.stylize(image, image.repeat(2, 1, 1, 1), None)
+    with pytest.raises(ValueError, match="positive save_every"):
+        core.stylize(image, image, None, frames=tmp_path)

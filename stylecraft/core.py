@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import torch
 from tqdm import tqdm
 
@@ -31,7 +33,7 @@ def stylize(
     model,
     *,
     steps=300,
-    lr=0.02,
+    lr=None,
     content_weight=1.0,
     style_weight=1e6,
     init="content",
@@ -43,7 +45,18 @@ def stylize(
     tv_weight=0.0,
     step_offset=0,
     preserve_color=False,
+    progress=True,
 ):
+    if (
+        content.shape[0] != 1
+        or style.shape[0] != 1
+        or (initial is not None and initial.shape[0] != 1)
+    ):
+        raise ValueError("stylize requires batch size 1")
+    if frames is not None and (save_every is None or save_every < 1):
+        raise ValueError("frames requires a positive save_every")
+    if lr is None:
+        lr = 1.0 if optimizer_name == "lbfgs" else 0.02
     chroma = None
     if preserve_color:
         mean, std = normalization_stats(content)
@@ -127,7 +140,8 @@ def stylize(
         loss.backward()
         return loss
 
-    with tqdm(range(1, steps + 1)) as bar:
+    step_range = range(1, steps + 1)
+    with tqdm(step_range) if progress else nullcontext(step_range) as bar:
         for step in bar:
             checkpoint = step_offset + step
             loss = optimizer.step(closure)
@@ -137,7 +151,8 @@ def stylize(
                         f"optimization diverged at step {checkpoint}. Lower --lr or the loss weights."
                     )
                 target.clamp_(minimum, maximum)
-            bar.set_postfix(loss=f"{loss.item():.3g}")
+            if progress:
+                bar.set_postfix(loss=f"{loss.item():.3g}")
             if frames is not None and (checkpoint % save_every == 0 or step == steps):
                 save_image(output_image(), frames / f"step-{checkpoint:06d}.png")
     return output_image()

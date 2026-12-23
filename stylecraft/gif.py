@@ -37,7 +37,9 @@ def cli(argv=None):
                         f"{path}: checkpoint exceeds {MAX_FRAME_PIXELS:,} pixels"
                     )
                 image.thumbnail((480, 480), Image.Resampling.LANCZOS)
-                frames.append(image.convert("RGB"))
+                frame = image.convert("RGB")
+                frame.info.clear()
+                frames.append(frame)
         canvas = max(
             (frame.size for frame in frames), key=lambda size: size[0] * size[1]
         )

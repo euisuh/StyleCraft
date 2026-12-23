@@ -4,6 +4,16 @@
 
 Transfer the colors and textures of a style image onto a photo with PyTorch and pretrained VGG-19. StyleCraft started as a course project on CUDA libraries.
 
+| Content | Style | Default blend | More content detail |
+| --- | --- | --- | --- |
+| <img src="assets/blue-marble.jpeg" alt="NASA Blue Marble image" width="200"> | <img src="assets/starry-night.jpeg" alt="The Starry Night by Vincent van Gogh" width="125"> | <img src="assets/out1.jpeg" alt="Stylized photo at the default style weight" width="200"> | <img src="assets/out.jpeg" alt="Stylized photo with a lower style weight" width="200"> |
+
+Demo sources are public-domain images. *Blue Marble* is credited to NASA/NOAA/GSFC/Suomi NPP/VIIRS/Norman Kuring. *The Starry Night* is by Vincent van Gogh, digitized by Google Art Project. [Blue Marble source and rights](https://commons.wikimedia.org/wiki/File:Blue_Marble.jpg) · [The Starry Night source and rights](https://commons.wikimedia.org/wiki/File:Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg)
+
+Both samples use `--size 192 --steps 150`. The left result uses the default loss weights. The right result uses `--style-weight 100000`.
+
+![Optimization from the original photo to the stylized result](assets/progress.gif)
+
 ## Install
 
 Use Python 3.10 or newer. CI runs on Python 3.10, 3.12, and 3.13.
@@ -14,7 +24,7 @@ python -m pip install git+https://github.com/euisuh/StyleCraft
 uvx --from git+https://github.com/euisuh/StyleCraft stylecraft content.jpg style.jpg result.png
 ```
 
-`python -m stylecraft` also runs the installed CLI. Tagged wheels are available through [GitHub Releases](https://github.com/euisuh/StyleCraft/releases) once published.
+`python -m stylecraft` also runs the installed CLI. Tagged wheels are distributed via [GitHub Releases](https://github.com/euisuh/StyleCraft/releases). The Git install above works directly from the source repository.
 
 For a local checkout:
 
@@ -39,16 +49,6 @@ stylecraft assets/blue-marble.jpeg assets/starry-night.jpeg result.jpeg
 
 The first run downloads the ImageNet VGG-19 weights (about 548 MB). StyleCraft verifies the SHA-256 checksum before loading downloaded or cached weights. [Torchvision VGG-19 documentation](https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.vgg19.html)
 
-## Results
-
-| Content | Style | Default blend | More content detail |
-| --- | --- | --- | --- |
-| <img src="assets/blue-marble.jpeg" alt="NASA Blue Marble image" width="200"> | <img src="assets/starry-night.jpeg" alt="The Starry Night by Vincent van Gogh" width="125"> | <img src="assets/out1.jpeg" alt="Stylized photo at the default style weight" width="200"> | <img src="assets/out.jpeg" alt="Stylized photo with a lower style weight" width="200"> |
-
-Demo sources are public-domain images. *Blue Marble* is credited to NASA/NOAA/GSFC/Suomi NPP/VIIRS/Norman Kuring. *The Starry Night* is by Vincent van Gogh, digitized by Google Art Project. [Blue Marble source and rights](https://commons.wikimedia.org/wiki/File:Blue_Marble.jpg) · [The Starry Night source and rights](https://commons.wikimedia.org/wiki/File:Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg)
-
-Both samples use `--size 192 --steps 150`. The left result uses the default loss weights. The right result uses `--style-weight 100000`.
-
 ## Tuning
 
 - For a quick preview, use `--size 192 --steps 50`.
@@ -59,7 +59,7 @@ Both samples use `--size 192 --steps 150`. The left result uses the default loss
 
 Each resized short side must be 16–1024 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data, 16 million pixels before resize and 1,048,576 pixels after resize. For a large or very wide image, reduce the requested size or crop the source.
 
-Inputs can be PNG, JPEG, WebP, BMP, GIF, or TIFF. Animated or multi-page inputs use the first frame. StyleCraft applies EXIF orientation and composites transparency onto white before resizing. Output can be PNG, JPEG, WebP, BMP, or TIFF. JPEG and WebP also limit each side to 65,500 and 16,383 pixels, respectively.
+Inputs can be PNG, JPEG, WebP, BMP, GIF, or TIFF. Animated or multi-page inputs use the first frame. StyleCraft applies EXIF orientation and composites transparency onto white before resizing. Unsigned 16-bit grayscale uses the full 0–65,535 range. Signed integer and float grayscale scale against the image peak, with a minimum white point of 255 and 1.0, respectively. Negative values map to black. Output can be PNG, JPEG, WebP, BMP, or TIFF. JPEG and WebP also limit each side to 65,500 and 16,383 pixels, respectively.
 
 ## Coarse-to-fine optimization
 
@@ -89,8 +89,6 @@ stylecraft-gif result.jpeg.frames progress.gif
 
 `--save-every` writes the initial state, every Nth step, and the final state as PNGs to a new directory next to the output. Use a fresh output name to keep an earlier run's frames. The GIF script sorts checkpoints by step and fits them onto a shared canvas within 480 × 480 px. It accepts PNG checkpoints up to 1,048,576 pixels each and evenly samples up to 120 frames, retaining the first and last. Multi-resolution runs include the last checkpoint of each stage.
 
-![Optimization from the original photo to the stylized result](assets/progress.gif)
-
 ## Method
 
 StyleCraft follows [Gatys et al.](https://arxiv.org/abs/1508.06576). A frozen VGG-19 with average pooling extracts the reference features once per resolution. The optimizer updates the output pixels using the content loss at `conv4_1` and the style loss across five VGG blocks. Each Gram matrix is normalized by its own channel count and spatial area. Updates are clamped to the valid RGB range, and export reverses ImageNet normalization before conversion.
@@ -98,14 +96,33 @@ StyleCraft follows [Gatys et al.](https://arxiv.org/abs/1508.06576). A frozen VG
 ## Python API
 
 ```python
-from stylecraft import stylize
-from stylecraft.cli import load_model
-from stylecraft.images import load_image, save_image
+from stylecraft import transfer
 
-content = load_image("content.jpg", size=192)
-style = load_image("style.jpg", size=96, min_side=64)
-save_image(stylize(content, style, load_model(), steps=50), "result.png")
+transfer(
+    "content.jpg",
+    "style.jpg",
+    "result.png",
+    size=192,
+    coarse_sizes=(96,),
+    steps=25,
+    preserve_color=True,
+    device="auto",
+)
 ```
+
+For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_image` from `stylecraft`. Adam defaults to a learning rate of 0.02 and L-BFGS to 1.0 in both the CLI and Python API. Use `--quiet` in the CLI or `progress=False` in `stylize()` to suppress the progress bar. `transfer()` is quiet by default.
+
+## Backend benchmark
+
+From a local checkout on Linux or macOS, run the bundled demo once to cache the VGG-19 weights. Then run each available backend in a separate process with the same settings.
+
+```sh
+python -m benchmarks.compare cpu cpu.png
+python -m benchmarks.compare cuda cuda.png
+python -m benchmarks.compare mps mps.png
+```
+
+Each run uses 50 Adam steps at a 192 px short side and reports wall time and peak host process memory as JSON. Wall time includes model loading, optimization, and PNG export. Peak host memory excludes dedicated GPU memory. Compare the saved PNGs side by side for visual quality. Use the same machine and cached weights when comparing backends. One cached run on Apple Silicon with PyTorch 2.10.0 measured 7.47 s and 1,357 MiB peak host memory on CPU.
 
 ## Development
 
@@ -118,5 +135,9 @@ python -m pip wheel --no-deps .
 ```
 
 GitHub Actions builds and installs the wheel with CPU PyTorch, checks the installed commands outside the checkout, and runs tests, lint, and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
+
+## Releasing
+
+Once the release changes are merged, tag the merged commit with the package version (for example, `v0.1.0`). The tag workflow checks the installed version, runs the test and lint gates, and publishes the tested wheel to GitHub Releases and PyPI. Before the first tag, configure the GitHub `pypi` environment and register a PyPI Trusted Publisher for `euisuh/StyleCraft`, workflow `release.yml`, environment `pypi`. [PyPI first-release setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
 [MIT license](LICENSE)
