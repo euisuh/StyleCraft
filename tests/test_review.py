@@ -514,6 +514,11 @@ def test_benchmark_emits_metrics(tmp_path, monkeypatch, capsys):
         assert report["peak_host_mib"] > 0
     assert report["device_mib"] is None
     assert report["warmup_steps"] == 2
+    assert report["steps"] == 50
+    assert report["size"] == 192
+    assert report["optimizer"] == "adam"
+    assert report["threads"] == 4
+    assert report["trial_seconds"] == [report["seconds"]]
     assert "stylecraft_version" in report and "commit" in report
     assert report["output"] == str(output)
     with Image.open(output) as image:
@@ -746,6 +751,10 @@ def benchmark_submission(tmp_path, monkeypatch):
             "seconds": 1.0,
             "peak_host_mib": None,
             "warmup_steps": 2,
+            "steps": 50,
+            "size": 192,
+            "optimizer": "adam",
+            "threads": 4,
             "commit": "a" * 40,
             "output": "cpu.png",
         },
@@ -759,6 +768,8 @@ def benchmark_submission(tmp_path, monkeypatch):
         ("seconds", True, "finite non-negative"),
         ("seconds", float("nan"), "finite non-negative"),
         ("device_mib", float("inf"), "finite non-negative"),
+        ("trial_seconds", [True], "finite non-negative"),
+        ("trial_seconds", [2.0], "trial median"),
         ("peak_host_mib", -1, "finite non-negative"),
         ("output", "../outside.png", "inside the submission directory"),
         ("output", "missing.png", "regular PNG file"),
@@ -815,21 +826,31 @@ def test_benchmark_registry_and_regression_comparison(
     report.main(["--registry", "."])
     assert "No submissions yet." in capsys.readouterr().out
     path.write_text(json.dumps(metadata), encoding="utf-8")
-    candidate = path.with_name("candidate.json")
+    Path("REFERENCE").write_text("run/cpu.json\n", encoding="utf-8")
+    candidate = path.with_name("aaa-candidate.json")
     candidate.write_text(
-        json.dumps(metadata | {"commit": "b" * 40, "seconds": 1.2}), encoding="utf-8"
+        json.dumps(metadata | {"commit": "b" * 40, "seconds": 3.3}), encoding="utf-8"
     )
+    path.write_text(json.dumps(metadata | {"seconds": 3.0}), encoding="utf-8")
     report.main(["--registry", "."])
     dashboard = capsys.readouterr().out
     assert "different or unknown StyleCraft revisions" in dashboard
     assert '<img src="run/cpu.png"' in dashboard
+    assert dashboard.index("a" * 40) < dashboard.index("b" * 40)
+    assert "50 adam steps at a 192 px short side" in dashboard
     assert "n/a" in dashboard
     report.main([str(path), str(candidate), "--check-regressions"])
     assert "≥10% slower" in capsys.readouterr().out
     candidate.write_text(
         json.dumps(
-            metadata | {"commit": "b" * 40, "seconds": 1.2, "hardware": "Other CPU"}
+            metadata | {"commit": "b" * 40, "seconds": 3.3, "hardware": "Other CPU"}
         ),
+        encoding="utf-8",
+    )
+    report.main([str(path), str(candidate), "--check-regressions"])
+    assert "≥10% slower" not in capsys.readouterr().out
+    candidate.write_text(
+        json.dumps(metadata | {"commit": "b" * 40, "seconds": 3.3, "steps": 60}),
         encoding="utf-8",
     )
     report.main([str(path), str(candidate), "--check-regressions"])
@@ -850,3 +871,91 @@ def test_benchmark_report_rejects_nonopaque_or_animated_png(
         Image.new("RGBA", (16, 16)).save(png)
     with pytest.raises(ValueError, match="opaque, still PNG"):
         report.read_luma(png)
+
+
+@pytest.mark.parametrize("value", [256, 65535])
+def test_benchmark_report_rejects_16_bit_png(benchmark_submission, value):
+    report, path, _ = benchmark_submission
+    png = path.with_suffix(".png")
+    Image.new("I;16", (16, 16), value).save(png)
+    with pytest.raises(ValueError, match="16-bit PNGs are unsupported"):
+        report.read_luma(png)
+
+
+def test_benchmark_artifact_contains_only_validated_previews(benchmark_submission):
+    import json
+
+    report, path, metadata = benchmark_submission
+    root = path.parent.parent
+    (root / "REFERENCE").write_text("run/cpu.json\n", encoding="utf-8")
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    (path.parent / "ignored.png").write_bytes(b"unvalidated")
+    artifact = root / "artifact"
+    report.main(["--registry", str(root), "--artifact-dir", str(artifact)])
+    assert sorted(p.name for p in artifact.iterdir()) == [
+        "benchmark.html",
+        "preview-1.png",
+    ]
+    preview = artifact / "preview-1.png"
+    assert not preview.is_symlink()
+    assert preview.read_bytes() == path.with_suffix(".png").read_bytes()
+    assert 'src="preview-1.png"' in (artifact / "benchmark.html").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("problem", ["missing reference", "shape mismatch", "symlink"])
+def test_benchmark_registry_rejects_invalid_artifact_input(
+    benchmark_submission, problem, capsys
+):
+    import json
+
+    report, path, metadata = benchmark_submission
+    root = path.parent.parent
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    if problem != "missing reference":
+        (root / "REFERENCE").write_text("run/cpu.json\n", encoding="utf-8")
+        candidate = path.with_name("candidate.png")
+        if problem == "shape mismatch":
+            Image.new("RGB", (16, 32)).save(candidate)
+        else:
+            try:
+                candidate.symlink_to(path.with_suffix(".png"))
+            except OSError:
+                pytest.skip("runner cannot create symlinks")
+        candidate.with_suffix(".json").write_text(
+            json.dumps(metadata | {"output": candidate.name}), encoding="utf-8"
+        )
+    artifact = root / "artifact"
+    with pytest.raises(SystemExit, match="2"):
+        report.main(["--registry", str(root), "--artifact-dir", str(artifact)])
+    message = {
+        "missing reference": "REFERENCE must name",
+        "shape mismatch": "SSIM requires matching images",
+        "symlink": "output cannot be a symlink",
+    }[problem]
+    assert message in capsys.readouterr().err
+    assert not artifact.exists()
+
+
+def test_benchmark_repeated_trials_report_median_and_interval(
+    benchmark_submission, monkeypatch, capsys
+):
+    import json
+
+    import compare
+
+    report, path, _ = benchmark_submission
+    samples = [6, 1, 3, 2, 5, 4]
+    stamps = iter(stamp for sample in samples for stamp in (10, 10 + sample))
+    monkeypatch.setattr(compare, "perf_counter", lambda: next(stamps))
+    monkeypatch.setattr(compare, "load_model", tiny_model)
+    monkeypatch.setattr(compare, "stylize", lambda content, *_, **__: content)
+    compare.main(
+        ["cpu", str(path.with_suffix(".png")), "--report", str(path), "--trials", "6"]
+    )
+    run = json.loads(path.read_text(encoding="utf-8"))
+    assert run["trial_seconds"] == samples
+    assert run["seconds"] == 3.5
+    report.main([str(path)])
+    assert "3.500<br>6 trials<br>≥95% CI [1.000, 6.000]" in capsys.readouterr().out

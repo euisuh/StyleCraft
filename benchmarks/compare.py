@@ -7,6 +7,7 @@ import subprocess
 from importlib.metadata import PackageNotFoundError, version
 from os.path import relpath
 from pathlib import Path
+from statistics import median
 from time import perf_counter
 
 import torch
@@ -16,6 +17,8 @@ from stylecraft.images import load_image, save_image
 from stylecraft.model import load_model, resolve_device
 
 ROOT = Path(__file__).resolve().parents[1]
+STEPS, SIZE, OPTIMIZER, THREADS, WARMUP_STEPS = 50, 192, "adam", 4, 2
+MAX_TRIALS = 30
 
 
 def peak_host_mib():
@@ -50,7 +53,12 @@ def main(argv=None):
     parser.add_argument("output", type=Path, help="PNG for visual comparison")
     parser.add_argument("--report", type=Path, help="Write portable JSON metadata")
     parser.add_argument("--hardware", help="Hardware model to show in the report")
+    parser.add_argument(
+        "--trials", type=int, default=1, help=f"Timed repetitions (1–{MAX_TRIALS})"
+    )
     args = parser.parse_args(argv)
+    if not 1 <= args.trials <= MAX_TRIALS:
+        parser.error(f"--trials must be between 1 and {MAX_TRIALS}")
     if args.output.suffix.lower() != ".png":
         parser.error("output must be a PNG")
     output = args.output.resolve()
@@ -70,25 +78,38 @@ def main(argv=None):
             parser.error(f"output would overwrite input image: {path}")
     if output.suffix.lower() != ".png" or not output.parent.is_dir() or output.is_dir():
         parser.error("output must resolve to a PNG file in an existing directory")
-    torch.set_num_threads(4)
-    content = load_image(content_path, 192).to(device)
+    torch.set_num_threads(THREADS)
+    content = load_image(content_path, SIZE).to(device)
     style = load_image(style_path, 96, min_side=64).to(device)
     model = load_model().to(device)
     accelerator = {"cuda": torch.cuda, "mps": torch.mps}.get(device)
-    stylize(content, style, model, steps=2, progress=False)
+    stylize(
+        content,
+        style,
+        model,
+        steps=WARMUP_STEPS,
+        optimizer_name=OPTIMIZER,
+        progress=False,
+    )
     if accelerator is not None:
         accelerator.synchronize()
-    if device == "cuda":
-        torch.cuda.reset_peak_memory_stats()
-    start = perf_counter()
-    result = stylize(content, style, model, steps=50, progress=False)
-    if accelerator is not None:
-        accelerator.synchronize()
-    elapsed = perf_counter() - start
+    samples = []
     device_mib = None
-    if device == "cuda":
-        device_mib = torch.cuda.max_memory_allocated() / 2**20
-    elif device == "mps":
+    for trial in range(args.trials):
+        if device == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        start = perf_counter()
+        result = stylize(
+            content, style, model, steps=STEPS, optimizer_name=OPTIMIZER, progress=False
+        )
+        if accelerator is not None:
+            accelerator.synchronize()
+        samples.append(round(perf_counter() - start, 3))
+        if device == "cuda":
+            device_mib = max(device_mib or 0, torch.cuda.max_memory_allocated() / 2**20)
+        if trial < args.trials - 1:
+            del result
+    if device == "mps":
         device_mib = torch.mps.driver_allocated_memory() / 2**20
     host_mib = peak_host_mib()
     package_version, commit = revision()
@@ -109,12 +130,17 @@ def main(argv=None):
                 torch.cuda.get_device_name() if device == "cuda" else platform.machine()
             ),
             "torch": str(torch.__version__),
-            "seconds": round(elapsed, 3),
+            "seconds": round(median(samples), 3),
+            "trial_seconds": samples,
             "peak_host_mib": host_mib,
             "device_mib": device_mib,
             "stylecraft_version": package_version,
             "commit": commit,
-            "warmup_steps": 2,
+            "warmup_steps": WARMUP_STEPS,
+            "steps": STEPS,
+            "size": SIZE,
+            "optimizer": OPTIMIZER,
+            "threads": THREADS,
             "output": report_output,
         }
     )

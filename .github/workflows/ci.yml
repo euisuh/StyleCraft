@@ -44,14 +44,14 @@ jobs:
       - run: python -m ruff format --check .
       - name: Generate community benchmark dashboard
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        run: python -m benchmarks.report --registry benchmarks/submissions > benchmark.html
+        run: >-
+          python -m benchmarks.report --registry benchmarks/submissions
+          --artifact-dir "${{ runner.temp }}/stylecraft-dashboard"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'push' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         with:
           name: benchmark-dashboard
-          path: |
-            benchmark.html
-            benchmarks/submissions/**/*.[pP][nN][gG]
+          path: ${{ runner.temp }}/stylecraft-dashboard/
           if-no-files-found: error
 
   windows-benchmark:

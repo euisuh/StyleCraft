@@ -6,6 +6,8 @@ import math
 from html import escape
 from os.path import relpath
 from pathlib import Path
+from shutil import copyfile
+from statistics import median
 from urllib.parse import quote
 
 import numpy as np
@@ -17,6 +19,7 @@ from stylecraft.images import MAX_RESIZED_PIXELS
 
 MAX_PNG_BYTES = 8 * 1024 * 1024
 MAX_JSON_BYTES = 16 * 1024
+PROTOCOL_FIELDS = ("warmup_steps", "steps", "size", "optimizer", "threads")
 
 
 def read_run(path, allow_external=False):
@@ -45,17 +48,40 @@ def read_run(path, allow_external=False):
             continue
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{field} must be a finite non-negative number")
-    if "warmup_steps" in run and (
-        type(run["warmup_steps"]) is not int or run["warmup_steps"] < 1
-    ):
-        raise ValueError("warmup_steps must be a positive integer")
+    for field in ("warmup_steps", "steps", "size", "threads"):
+        if field in run and (type(run[field]) is not int or run[field] < 1):
+            raise ValueError(f"{field} must be a positive integer")
+    if "optimizer" in run and run["optimizer"] not in ("adam", "lbfgs"):
+        raise ValueError("optimizer must be adam or lbfgs")
+    if "trial_seconds" in run:
+        trials = run["trial_seconds"]
+        if (
+            not isinstance(trials, list)
+            or not 1 <= len(trials) <= 30
+            or any(
+                type(t) not in (int, float) or not math.isfinite(t) or t < 0
+                for t in trials
+            )
+        ):
+            raise ValueError(
+                "trial_seconds must contain 1–30 finite non-negative numbers"
+            )
+        if round(median(trials), 3) != run["seconds"]:
+            raise ValueError("seconds must be the trial median rounded to milliseconds")
     directory = path.parent.resolve()
     location = Path(run["output"])
     if not allow_external and location.anchor:
         raise ValueError("output must be inside the submission directory")
-    output = (directory / location).resolve()
+    unresolved = directory / location
+    output = unresolved.resolve()
     if not allow_external and not output.is_relative_to(directory):
         raise ValueError("output must be inside the submission directory")
+    if not allow_external and any(
+        part.is_symlink()
+        for part in (unresolved, *unresolved.parents)
+        if part.is_relative_to(directory)
+    ):
+        raise ValueError("output cannot be a symlink or use a symlink directory")
     if output.suffix.lower() != ".png" or not output.is_file():
         raise ValueError("output must be a regular PNG file")
     return run, output
@@ -66,8 +92,12 @@ def read_luma(path):
         handle.seek(0, 2)
         if handle.tell() > MAX_PNG_BYTES:
             raise ValueError(f"{path}: PNG exceeds {MAX_PNG_BYTES:,} encoded bytes")
+        handle.seek(24)  # PNG IHDR bit depth, including RGB downsampled by Pillow.
+        depth = handle.read(1)
         handle.seek(0)
         with Image.open(handle, formats=("PNG",)) as image:
+            if depth == b"\x10":
+                raise ValueError(f"{path}: 16-bit PNGs are unsupported")
             if image.width * image.height > MAX_RESIZED_PIXELS:
                 raise ValueError(f"{path}: PNG exceeds {MAX_RESIZED_PIXELS:,} pixels")
             if (
@@ -99,6 +129,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, nargs="*")
     parser.add_argument("--registry", type=Path, help="Discover submissions by folder")
+    parser.add_argument(
+        "--artifact-dir",
+        type=Path,
+        help="Write the dashboard and validated previews to a new directory",
+    )
     parser.add_argument("--allow-external-output", action="store_true")
     parser.add_argument(
         "--check-regressions",
@@ -106,21 +141,45 @@ def main(argv=None):
         help="Flag slowdowns on the reference machine",
     )
     args = parser.parse_args(argv)
+    if args.artifact_dir is not None and args.registry is None:
+        parser.error("--artifact-dir requires --registry")
     if args.registry is not None:
         if not args.registry.is_dir():
             parser.error("--registry must be a directory")
         if args.allow_external_output:
             parser.error("--registry requires confined output paths")
+        if args.reports:
+            parser.error("--registry discovers reports without positional arguments")
         root = args.registry.resolve()
         for submission in sorted(root.glob("*/*.json")):
             if submission.is_symlink() or submission.parent.is_symlink():
                 parser.error(f"{submission}: registry submissions cannot be symlinks")
             args.reports.append(submission)
+        if args.reports:
+            pointer = root / "REFERENCE"
+            try:
+                if pointer.is_symlink() or not pointer.is_file():
+                    raise ValueError("REFERENCE must name a submission JSON")
+                with pointer.open("rb") as handle:
+                    selection = handle.read(MAX_JSON_BYTES + 1)
+                location = Path(selection.decode("utf-8").strip())
+                selected = root / location
+                if (
+                    len(selection) > MAX_JSON_BYTES
+                    or location.anchor
+                    or selected not in args.reports
+                ):
+                    raise ValueError("REFERENCE must name a discovered submission JSON")
+            except (OSError, ValueError) as error:
+                parser.error(f"{pointer}: {error}")
+            args.reports.remove(selected)
+            args.reports.insert(0, selected)
     elif not args.reports:
         parser.error("provide reports or --registry")
     rows = []
     revisions = set()
     protocols = set()
+    previews = []
     try:
         for path in args.reports:
             run, output = read_run(path, args.allow_external_output)
@@ -129,18 +188,24 @@ def main(argv=None):
                 reference = result
                 baseline = run
             score = structural_similarity(reference, result)
-            try:
-                preview_url = quote(Path(relpath(output)).as_posix())
-            except ValueError:
-                preview_url = output.as_uri()
+            if args.artifact_dir is not None:
+                preview_url = f"preview-{len(previews) + 1}.png"
+                previews.append((output, preview_url))
+            else:
+                try:
+                    preview_url = quote(Path(relpath(output)).as_posix())
+                except ValueError:
+                    preview_url = output.as_uri()
             provenance = (run.get("stylecraft_version"), run.get("commit"))
             revisions.add(provenance)
-            warmup_steps = run.get("warmup_steps")
-            protocols.add(warmup_steps)
+            protocol_key = tuple(run.get(field) for field in PROTOCOL_FIELDS)
+            protocols.add(protocol_key)
+            warmup_steps, steps, size, optimizer, threads = protocol_key
             protocol = (
-                f"Warm-up steps {warmup_steps}"
-                if warmup_steps is not None
-                else "Unspecified timing protocol"
+                f"{steps} {optimizer} steps at a {size} px short side, "
+                f"{threads} threads, {warmup_steps} warm-up steps"
+                if None not in protocol_key
+                else "Incomplete timing protocol"
             )
             package_version, commit = (
                 escape(value or "unknown") for value in provenance
@@ -150,9 +215,16 @@ def main(argv=None):
                 for field in ("peak_host_mib", "device_mib")
             ]
             timing = f"{run['seconds']:.3f}"
+            trials = run.get("trial_seconds", ())
+            if len(trials) > 1:
+                timing += f"<br>{len(trials)} trials"
+                if len(trials) >= 6:
+                    timing += f"<br>≥95% CI [{min(trials):.3f}, {max(trials):.3f}]"
+            if run.get("device_mib") is not None and run["device"] == "mps":
+                memory[1] += "<br>allocated at end"
             if (
                 args.check_regressions
-                and baseline.get("warmup_steps")
+                and None not in protocol_key
                 and baseline.get("commit")
                 and run.get("commit")
                 and baseline["commit"] != run["commit"]
@@ -163,11 +235,11 @@ def main(argv=None):
                         "hardware",
                         "platform",
                         "torch",
-                        "warmup_steps",
+                        *PROTOCOL_FIELDS,
                     )
                 )
-                and baseline["seconds"] > 0
-                and run["seconds"] >= 1.10 * baseline["seconds"]
+                and (baseline_ms := round(baseline["seconds"] * 1000)) > 0
+                and round(run["seconds"] * 1000) * 10 >= baseline_ms * 11
             ):
                 timing += "<br>≥10% slower than reference"
             rows.append(
@@ -199,7 +271,7 @@ def main(argv=None):
         )
     if not rows:
         notices.append("No submissions yet.")
-    print(
+    dashboard = (
         """<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -213,7 +285,8 @@ th, td {padding: .75rem; border-bottom: 1px solid #aaa; vertical-align: top}
 img {width: 10rem; height: auto}
 </style>
 <h1>StyleCraft backend benchmark</h1>
-<p>50 Adam steps at a 192 px short side. SSIM measures luminance similarity to the first row.</p>
+<p>SSIM measures luminance similarity to the reference in the first row.
+Timings show the median when multiple trials are provided.</p>
 """
         + "".join(f"<p>{notice}</p>" for notice in notices)
         + """<section><table>
@@ -223,6 +296,18 @@ img {width: 10rem; height: auto}
         + "\n".join(rows)
         + "</tbody></table></section></html>"
     )
+    if args.artifact_dir is None:
+        print(dashboard)
+    else:
+        try:
+            args.artifact_dir.mkdir()
+            for source, name in previews:
+                copyfile(source, args.artifact_dir / name)
+            (args.artifact_dir / "benchmark.html").write_text(
+                dashboard, encoding="utf-8"
+            )
+        except OSError as error:
+            parser.error(str(error))
 
 
 if __name__ == "__main__":
