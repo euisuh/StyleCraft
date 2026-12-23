@@ -1,13 +1,16 @@
-from types import SimpleNamespace
-
 import pytest
 import torch
 from PIL import Image
 from torch import nn
 
-import main
-from progress_gif import cli as gif_cli
-from utils import load_image, normalization_stats, save_image, tensor_to_image
+from stylecraft import cli, core
+from stylecraft.gif import cli as gif_cli
+from stylecraft.images import (
+    load_image,
+    normalization_stats,
+    save_image,
+    tensor_to_image,
+)
 
 
 def test_rgb_round_trip_and_clipping(tmp_path):
@@ -36,8 +39,8 @@ def test_rgb_round_trip_and_clipping(tmp_path):
 def test_gram_matrix():
     features = torch.arange(1, 9, dtype=torch.float32).reshape(1, 2, 2, 2)
     expected = torch.tensor([[30, 70], [70, 174]]) / 8
-    torch.testing.assert_close(main.gram_matrix(features), expected)
-    torch.testing.assert_close(main.gram_matrix(features.reshape(1, 2, 1, 4)), expected)
+    torch.testing.assert_close(core.gram_matrix(features), expected)
+    torch.testing.assert_close(core.gram_matrix(features.reshape(1, 2, 1, 4)), expected)
 
 
 def tiny_model():
@@ -53,16 +56,16 @@ def test_two_steps_reduce_loss_without_model_gradients():
 
     def loss(image):
         with torch.no_grad():
-            style_gram = main.gram_matrix(model(style))
-            return (main.gram_matrix(model(image)) - style_gram).square().mean()
+            style_gram = core.gram_matrix(model(style))
+            return (core.gram_matrix(model(image)) - style_gram).square().mean()
 
-    target = main.stylize(content, style, model, steps=2)
+    target = core.stylize(content, style, model, steps=2)
     assert loss(target) < loss(content)
     assert all(
         parameter.grad is None and not parameter.requires_grad
         for parameter in model.parameters()
     )
-    target = main.stylize(content, style, model, steps=2, lr=100)
+    target = core.stylize(content, style, model, steps=2, lr=100)
     mean, std = normalization_stats(target)
     rgb = target * std + mean
     assert rgb.min() >= -1e-6 and rgb.max() <= 1 + 1e-6
@@ -70,9 +73,7 @@ def test_two_steps_reduce_loss_without_model_gradients():
 
 def test_cpu_cli_and_progress_gif(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(
-        main.models, "vgg19", lambda *, weights: SimpleNamespace(features=tiny_model())
-    )
+    monkeypatch.setattr(cli, "load_model", tiny_model)
     output = tmp_path / "out.png"
     inputs = ["assets/blue-marble.jpeg", "assets/starry-night.jpeg"]
     options = [
@@ -87,9 +88,9 @@ def test_cpu_cli_and_progress_gif(tmp_path, monkeypatch):
         "--seed",
         "7",
     ]
-    main.cli([*inputs, str(output), *options, "--save-every", "3"])
+    cli.cli([*inputs, str(output), *options, "--save-every", "3"])
     replay = tmp_path / "replay.png"
-    main.cli([*inputs, str(replay), *options])
+    cli.cli([*inputs, str(replay), *options])
     assert replay.read_bytes() == output.read_bytes()
     with Image.open(output) as result:
         assert min(result.size) == 64
@@ -141,9 +142,9 @@ def test_cli_rejects_invalid_jobs_before_loading_model(
     ]:
         Image.new("1", size).save(tmp_path / name)
     monkeypatch.setattr(
-        main.models, "vgg19", lambda **_: pytest.fail("loaded model before validation")
+        cli, "load_model", lambda: pytest.fail("loaded model before validation")
     )
     with pytest.raises(SystemExit) as exc:
-        main.cli([str(tmp_path / name) for name in (content, style, output)])
+        cli.cli([str(tmp_path / name) for name in (content, style, output)])
     assert exc.value.code == 2
     assert error in capsys.readouterr().err

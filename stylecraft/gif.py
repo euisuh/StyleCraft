@@ -1,7 +1,9 @@
 import argparse
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
+
+from .images import atomic_save
 
 MAX_FRAMES = 120
 MAX_FRAME_PIXELS = 1_048_576
@@ -35,17 +37,22 @@ def cli(argv=None):
                         f"{path}: checkpoint exceeds {MAX_FRAME_PIXELS:,} pixels"
                     )
                 image.thumbnail((480, 480), Image.Resampling.LANCZOS)
-                frames.append(image.convert("RGB").quantize())
+                frames.append(image.convert("RGB"))
+        canvas = max(
+            (frame.size for frame in frames), key=lambda size: size[0] * size[1]
+        )
+        frames = [
+            ImageOps.pad(frame, canvas, Image.Resampling.LANCZOS).quantize()
+            for frame in frames
+        ]
+        atomic_save(
+            frames[0],
+            args.output,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=[180] * (len(frames) - 1) + [1200],
+            loop=0,
+        )
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         parser.error(str(error))
-    frames[0].save(
-        args.output,
-        save_all=True,
-        append_images=frames[1:],
-        duration=[180] * (len(frames) - 1) + [1200],
-        loop=0,
-    )
-
-
-if __name__ == "__main__":
-    cli()

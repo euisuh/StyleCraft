@@ -1,119 +1,48 @@
 import argparse
+import hashlib
 import math
+import shutil
 from pathlib import Path
 
 import torch
 from PIL import Image
 from torchvision import models
-from tqdm import tqdm
 
-from utils import NORMALIZE, OUTPUT_FORMATS, load_image, normalization_stats, save_image
+from .core import stylize
+from .images import OUTPUT_FORMATS, load_image, save_image, validate_output_size
 
-# Use the ReLU output after the first convolution in each VGG block.
-LAYERS = {1: "conv1_1", 6: "conv2_1", 11: "conv3_1", 20: "conv4_1", 29: "conv5_1"}
-STYLE_WEIGHTS = dict(zip(LAYERS.values(), (1.0, 0.75, 0.2, 0.2, 0.2)))
+VGG19_SHA256 = "dcbb9e9dad569fff7a846263a77324fc34978fea2bfb039c012d710e1776ae44"
 
 
-def get_features(image, model):
-    features = {}
-    for index, layer in enumerate(model):
-        image = layer(image)
-        if index in LAYERS:
-            features[LAYERS[index]] = image
-        if index == max(LAYERS):
-            break
-    return features
-
-
-def gram_matrix(tensor):
-    _, channels, height, width = tensor.shape
-    flat = tensor.reshape(channels, height * width)
-    return (flat @ flat.T) / (channels * height * width)
-
-
-def stylize(
-    content,
-    style,
-    model,
-    *,
-    steps=300,
-    lr=0.02,
-    content_weight=1.0,
-    style_weight=1e6,
-    init="content",
-    seed=None,
-    save_every=None,
-    frames=None,
-    initial=None,
-    optimizer_name="adam",
-    tv_weight=0.0,
-    step_offset=0,
-):
-    model.eval().requires_grad_(False)
-    with torch.no_grad():
-        content_reference = get_features(content, model)["conv4_1"]
-        style_reference = {
-            layer: gram_matrix(feature)
-            for layer, feature in get_features(style, model).items()
-        }
-
-    target = content.detach().clone()
-    if initial is not None:
-        target = initial.detach().clone()
-    elif init == "noise":
-        if seed is not None:
-            # MPS has no per-run generator, so generate seeded noise on CPU.
-            noise_device = "cpu" if target.device.type == "mps" else target.device
-            generator = torch.Generator(device=noise_device).manual_seed(seed)
-            target = torch.rand(
-                target.shape, device=noise_device, generator=generator
-            ).to(target)
-        else:
-            target.uniform_()
-        target = NORMALIZE(target)
-    target.requires_grad_(True)
-    mean, std = normalization_stats(target)
-    minimum, maximum = -mean / std, (1 - mean) / std
-    if optimizer_name == "lbfgs":
-        optimizer = torch.optim.LBFGS(
-            [target],
-            lr=lr,
-            max_iter=1,
-            history_size=10,
-            line_search_fn="strong_wolfe",
-        )
-    else:
-        optimizer = torch.optim.Adam([target], lr=lr)
-
-    if frames is not None and step_offset == 0:
-        save_image(target, frames / "step-000000.png")
-
-    def closure():
-        optimizer.zero_grad()
-        features = get_features(target, model)
-        content_loss = (features["conv4_1"] - content_reference).square().mean()
-        style_loss = sum(
-            weight
-            * (gram_matrix(features[layer]) - style_reference[layer]).square().mean()
-            for layer, weight in STYLE_WEIGHTS.items()
-        )
-        loss = content_weight * content_loss + style_weight * style_loss
-        if tv_weight:
-            rgb = target * std
-            loss = loss + tv_weight * (
-                rgb.diff(dim=-1).abs().mean() + rgb.diff(dim=-2).abs().mean()
+def load_model():
+    url = models.VGG19_Weights.IMAGENET1K_V1.url
+    checkpoint = Path(torch.hub.get_dir()) / "checkpoints" / url.rsplit("/", 1)[-1]
+    if not checkpoint.exists():
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        torch.hub.download_url_to_file(url, str(checkpoint), hash_prefix=VGG19_SHA256)
+    with checkpoint.open("rb") as handle:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if digest.hexdigest() != VGG19_SHA256:
+            raise ValueError(
+                f"VGG-19 checksum mismatch. Remove {checkpoint} and retry."
             )
-        loss.backward()
-        return loss
+        handle.seek(0)
+        state = torch.load(handle, map_location="cpu", weights_only=True)
 
-    for step in tqdm(range(1, steps + 1)):
-        optimizer.step(closure)
-        with torch.no_grad():
-            target.clamp_(minimum, maximum)
-        checkpoint = step_offset + step
-        if frames is not None and (checkpoint % save_every == 0 or step == steps):
-            save_image(target, frames / f"step-{checkpoint:06d}.png")
-    return target.detach()
+    model = models.vgg19(weights=None, init_weights=False).features
+    model.load_state_dict(
+        {
+            key.removeprefix("features."): value
+            for key, value in state.items()
+            if key.startswith("features.")
+        }
+    )
+    for index, layer in enumerate(model):
+        if isinstance(layer, torch.nn.MaxPool2d):
+            model[index] = torch.nn.AvgPool2d(kernel_size=2, stride=2)
+    return model
 
 
 def resolve_device(requested):
@@ -139,6 +68,7 @@ def resize_short_side(tensor, size):
         size=(height * size // short, width * size // short),
         mode="bilinear",
         align_corners=False,
+        antialias=size < short,
     )
 
 
@@ -183,6 +113,11 @@ def cli(argv=None):
     )
     parser.add_argument(
         "--save-every", type=int, metavar="N", help="Save PNG checkpoints every N steps"
+    )
+    parser.add_argument(
+        "--preserve-color",
+        action="store_true",
+        help="Transfer luminance and retain content colors",
     )
     args = parser.parse_args(argv)
 
@@ -235,29 +170,34 @@ def cli(argv=None):
     try:
         device = resolve_device(args.device)
         content = load_image(args.content_image_path, args.size)
+        validate_output_size(content.shape[-2:], OUTPUT_FORMATS[output.suffix.lower()])
         style = load_image(args.style_image_path, int(style_size), min_side=64)
+    except torch.OutOfMemoryError:
+        parser.error("out of memory. Reduce --size or try --device cpu.")
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         parser.error(str(error))
 
     try:
-        model = models.vgg19(weights=models.VGG19_Weights.IMAGENET1K_V1).features
-    except (OSError, RuntimeError) as error:
-        parser.error(f"could not load VGG-19 weights: {error}")
-    for index, layer in enumerate(model):
-        if isinstance(layer, torch.nn.MaxPool2d):
-            model[index] = torch.nn.AvgPool2d(kernel_size=2, stride=2)
-
-    model, content, style = model.to(device), content.to(device), style.to(device)
-    if frames is not None:
         try:
+            model = load_model()
+        except torch.OutOfMemoryError:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.error(f"could not load VGG-19 weights: {error}")
+        model = model.to(device)
+        if frames is not None:
             frames.mkdir()
-        except OSError as error:
-            parser.error(str(error))
+    except torch.OutOfMemoryError:
+        parser.error("out of memory. Reduce --size or try --device cpu.")
+    except OSError as error:
+        parser.error(str(error))
     target = None
     try:
         for stage, size in enumerate(sizes):
-            content_stage = resize_short_side(content, size)
-            style_stage = resize_short_side(style, int(size * args.style_scale))
+            content_stage = resize_short_side(content, size).to(device)
+            style_stage = resize_short_side(style, int(size * args.style_scale)).to(
+                device
+            )
             if target is not None:
                 target = torch.nn.functional.interpolate(
                     target,
@@ -281,8 +221,17 @@ def cli(argv=None):
                 optimizer_name=args.optimizer,
                 tv_weight=args.tv_weight,
                 step_offset=stage * args.steps,
+                preserve_color=args.preserve_color,
             )
         save_image(target, output)
+    except (torch.OutOfMemoryError, ValueError) as error:
+        if frames is not None:
+            shutil.rmtree(frames, ignore_errors=True)
+        if isinstance(error, torch.OutOfMemoryError):
+            parser.error("out of memory. Reduce --size or try --device cpu.")
+        parser.error(str(error))
+    except OSError as error:
+        parser.error(str(error))
     except BaseException:
         if frames is not None:
             try:
@@ -294,7 +243,3 @@ def cli(argv=None):
             except OSError:
                 pass
         raise
-
-
-if __name__ == "__main__":
-    cli()

@@ -1,11 +1,13 @@
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
 
 from PIL import Image, ImageOps
 from torchvision import transforms
 
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
+MAX_INPUT_BYTES = 80 * 1024 * 1024
 MAX_INPUT_PIXELS = 16_000_000
 MAX_RESIZED_PIXELS = 1_048_576
 NORMALIZE = transforms.Normalize(MEAN, STD)
@@ -22,7 +24,18 @@ OUTPUT_FORMATS = {
 
 
 def load_image(image_path, size=512, *, min_side=1):
-    with Image.open(image_path, formats=INPUT_FORMATS) as image:
+    with Path(image_path).open("rb") as handle:
+        handle.seek(0, 2)
+        if handle.tell() > MAX_INPUT_BYTES:
+            raise ValueError(
+                f"{image_path}: input exceeds {MAX_INPUT_BYTES:,} encoded bytes"
+            )
+        handle.seek(0)
+        return _decode_image(handle, image_path, size, min_side)
+
+
+def _decode_image(handle, image_path, size, min_side):
+    with Image.open(handle, formats=INPUT_FORMATS) as image:
         # Check the pixel count before EXIF transposition decodes the image.
         if image.width * image.height > MAX_INPUT_PIXELS:
             raise ValueError(f"{image_path}: input exceeds {MAX_INPUT_PIXELS:,} pixels")
@@ -60,12 +73,32 @@ def save_image(image_tensor, output_path):
     image_format = OUTPUT_FORMATS.get(output_path.suffix.lower())
     if image_format is None:
         raise ValueError(f"unsupported output extension: {output_path.suffix}")
-    temporary = None
-    try:
-        with NamedTemporaryFile(dir=output_path.parent, delete=False) as handle:
-            temporary = Path(handle.name)
-            tensor_to_image(image_tensor).save(handle, format=image_format)
+    validate_output_size(image_tensor.shape[-2:], image_format)
+    atomic_save(tensor_to_image(image_tensor), output_path, format=image_format)
+
+
+def luminance(rgb):
+    coefficients = rgb.new_tensor((0.299, 0.587, 0.114)).view(3, 1, 1)
+    return (rgb * coefficients).sum(dim=-3, keepdim=True)
+
+
+def validate_output_size(dimensions, image_format):
+    limit = {"JPEG": 65_500, "WEBP": 16_383}.get(image_format)
+    if limit is not None and max(dimensions) > limit:
+        raise ValueError(
+            f"{image_format} output sides must be at most {limit:,} px. Reduce --size or use PNG."
+        )
+
+
+def atomic_save(image, output_path, **options):
+    with TemporaryDirectory(dir=output_path.parent) as directory:
+        temporary = Path(directory) / "image"
+        with temporary.open("xb") as handle:
+            image.save(handle, **options)
+        try:
+            mode = S_IMODE(output_path.stat().st_mode)
+        except FileNotFoundError:
+            pass
+        else:
+            temporary.chmod(mode)
         temporary.replace(output_path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
