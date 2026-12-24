@@ -225,11 +225,12 @@ def main(argv=None):
             if (
                 args.check_regressions
                 and None not in protocol_key
+                and None not in (baseline.get(f) for f in PROTOCOL_FIELDS)
                 and baseline.get("commit")
                 and run.get("commit")
                 and baseline["commit"] != run["commit"]
                 and all(
-                    baseline[field] == run.get(field)
+                    baseline.get(field) == run.get(field)
                     for field in (
                         "device",
                         "hardware",

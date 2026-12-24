@@ -1123,3 +1123,39 @@ def test_save_failure_writes_recovery_png(job, tmp_path, monkeypatch, capsys):
     recovered = tmp_path / "result.recovered.png"
     assert f"Result saved to {recovered}" in capsys.readouterr().err
     assert recovered.is_file() and not (tmp_path / "result.png").exists()
+
+
+@pytest.mark.parametrize(
+    "options", [{"save_every": 2.5}, {"coarse_sizes": (32.0,), "size": 64}]
+)
+def test_transfer_rejects_non_integer_intervals_and_sizes(job, options):
+    with pytest.raises(ValueError, match="integer"):
+        pipeline.transfer(*job[:3], device="cpu", **options)
+
+
+def test_mps_oom_runtime_error_gets_reduce_size_hint(job, monkeypatch, capsys):
+    def fail(*_, **__):
+        raise RuntimeError("MPS backend out of memory (MPS allocated: 8 GiB)")
+
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "stylize", fail)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32"])
+    assert "out of memory. Reduce --size" in capsys.readouterr().err
+
+
+def test_regression_check_ignores_reference_without_protocol_fields(
+    benchmark_submission, monkeypatch, capsys
+):
+    import json
+
+    report, path, metadata = benchmark_submission
+    monkeypatch.chdir(path.parent.parent)
+    bare = {k: v for k, v in metadata.items() if k not in report.PROTOCOL_FIELDS}
+    path.write_text(json.dumps(bare), encoding="utf-8")
+    candidate = path.with_name("aaa-candidate.json")
+    candidate.write_text(
+        json.dumps(metadata | {"commit": "b" * 40, "seconds": 9.0}), encoding="utf-8"
+    )
+    report.main([str(path), str(candidate), "--check-regressions"])
+    assert "≥10% slower" not in capsys.readouterr().out

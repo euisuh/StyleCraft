@@ -54,7 +54,7 @@ def test_real_vgg_lbfgs_coarse_to_fine_preserve_color(tmp_path):
         coarse_sizes=(32,),
         optimizer_name="lbfgs",
         preserve_color=True,
-        device="cpu",
+        device=os.environ.get("STYLECRAFT_DEVICE", "cpu"),
     )
     result = images.load_image(output, 48)
     content = images.load_image(content_path, 48)

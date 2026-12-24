@@ -76,14 +76,16 @@ def transfer(
         (content_weight, style_weight, tv_weight),
         seed,
     )
-    if save_every is not None and save_every < 1:
-        raise ValueError("--save-every must be positive")
+    if save_every is not None and (type(save_every) is not int or save_every < 1):
+        raise ValueError("--save-every must be a positive integer")
     if (
         type(size) is not int
         or not 16 <= size <= 1024
         or not math.isfinite(style_scale)
     ):
         raise ValueError("--size must be 16–1024 and --style-scale must be finite")
+    if any(type(s) is not int for s in coarse_sizes):
+        raise ValueError("--coarse-size values must be integers")
     sizes = [*coarse_sizes, size]
     if min(sizes) < 16 or sizes != sorted(set(sizes)):
         raise ValueError(
@@ -167,14 +169,18 @@ def transfer(
             if isinstance(error, ValueError) and kept:
                 raise ValueError(f"{error} Checkpoints saved in {frames}.") from error
             raise
-    except torch.OutOfMemoryError as error:
-        hint = (
-            "Reduce --size."
-            if device == "cpu"
-            else "Reduce --size or try --device cpu."
-        )
-        raise RuntimeError(f"out of memory. {hint}{_kept_note(frames)}") from error
     except RuntimeError as error:
+        # MPS reports OOM as a plain RuntimeError, CUDA/CPU as torch.OutOfMemoryError.
+        if (
+            isinstance(error, torch.OutOfMemoryError)
+            or "out of memory" in str(error).lower()
+        ):
+            hint = (
+                "Reduce --size."
+                if device == "cpu"
+                else "Reduce --size or try --device cpu."
+            )
+            raise RuntimeError(f"out of memory. {hint}{_kept_note(frames)}") from error
         if not _DEVICE_ERROR.search(str(error)):
             if note := _kept_note(frames):
                 raise RuntimeError(f"{error}.{note}") from error
