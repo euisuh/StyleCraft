@@ -28,13 +28,15 @@ def gram_matrix(tensor):
     return (flat @ flat.T) / (channels * height * width)
 
 
-def validate_optimization(steps, lr, init, optimizer_name, weights):
+def validate_optimization(steps, lr, init, optimizer_name, weights, seed=None):
     if init not in ("content", "noise"):
         raise ValueError("init must be content or noise")
     if optimizer_name not in ("adam", "lbfgs"):
         raise ValueError("optimizer_name must be adam or lbfgs")
-    if not isinstance(steps, int) or steps < 1:
+    if type(steps) is not int or steps < 1:
         raise ValueError("--steps must be a positive integer")
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
+        raise ValueError("--seed must be between 0 and 2**64 - 1")
     if lr is not None and not 0 < lr <= torch.finfo(torch.float32).max:
         raise ValueError("--lr must be finite, positive, and fit in float32")
     if any(not math.isfinite(weight) or weight < 0 for weight in weights):
@@ -61,8 +63,18 @@ def stylize(
     preserve_color=False,
     progress=True,
 ):
+    """Optimize an image toward content and style.
+
+    Puts ``model`` in eval mode and freezes its parameters (``requires_grad=False``)
+    in place. Pass a copy if the model is shared with training code.
+    """
     validate_optimization(
-        steps, lr, init, optimizer_name, (content_weight, style_weight, tv_weight)
+        steps,
+        lr,
+        init,
+        optimizer_name,
+        (content_weight, style_weight, tv_weight),
+        seed,
     )
     if (
         content.shape[0] != 1
@@ -99,12 +111,9 @@ def stylize(
         target = initial.detach().clone()
     elif init == "noise":
         if seed is not None:
-            # MPS has no per-run generator, so generate seeded noise on CPU.
-            noise_device = "cpu" if target.device.type == "mps" else target.device
-            generator = torch.Generator(device=noise_device).manual_seed(seed)
-            target = torch.rand(
-                target.shape, device=noise_device, generator=generator
-            ).to(target)
+            # CPU generator on every backend so a seed gives the same noise everywhere.
+            generator = torch.Generator("cpu").manual_seed(seed)
+            target = torch.rand(target.shape, generator=generator).to(target)
         else:
             target.uniform_()
         target = NORMALIZE(target)
@@ -152,7 +161,9 @@ def stylize(
             loss = loss + tv_weight * (
                 rgb.diff(dim=-1).abs().mean() + rgb.diff(dim=-2).abs().mean()
             )
-        if not torch.isfinite(loss):
+        # Only NaN aborts here: L-BFGS line search probes trial points and may back
+        # off from an inf loss. The post-step check on `target` catches real divergence.
+        if torch.isnan(loss):
             raise ValueError(
                 f"optimization diverged at step {checkpoint}. Lower --lr or the loss weights."
             )

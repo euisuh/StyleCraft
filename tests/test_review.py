@@ -1,4 +1,6 @@
+import hashlib
 import os
+import pickle
 import stat
 from pathlib import Path
 
@@ -8,7 +10,7 @@ from PIL import Image
 from test_core import tiny_model
 from torch import nn
 
-from stylecraft import cli, core
+from stylecraft import cli, core, pipeline
 from stylecraft import gif as progress_gif
 from stylecraft import model as vgg_model
 from stylecraft.images import load_image, save_image, tensor_to_image
@@ -100,13 +102,13 @@ def test_gif_encoded_limit_precedes_decoder(tmp_path, monkeypatch, capsys):
 def test_device_priority(monkeypatch):
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    assert cli.resolve_device("auto") == "mps"
-    assert cli.resolve_device("cpu") == "cpu"
+    assert pipeline.resolve_device("auto") == "mps"
+    assert pipeline.resolve_device("cpu") == "cpu"
     with pytest.raises(ValueError, match="unavailable"):
-        cli.resolve_device("cuda")
+        pipeline.resolve_device("cuda")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    assert cli.resolve_device("auto") == "cuda"
-    assert cli.resolve_device("mps") == "mps"
+    assert pipeline.resolve_device("auto") == "cuda"
+    assert pipeline.resolve_device("mps") == "mps"
 
 
 @pytest.fixture
@@ -120,26 +122,28 @@ def test_weight_failure_allows_retry(job, tmp_path, monkeypatch, capsys):
     def fail(**_):
         raise RuntimeError("hash mismatch")
 
-    monkeypatch.setattr(cli, "load_model", fail)
+    monkeypatch.setattr(pipeline, "load_model", fail)
     args = [*job, "--size", "32", "--steps", "1", "--save-every", "1"]
     with pytest.raises(SystemExit, match="2"):
         cli.cli(args)
     assert "could not load VGG-19 weights: hash mismatch" in capsys.readouterr().err
     assert not (tmp_path / "result.png.frames").exists()
-    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
     cli.cli(args)
     assert (tmp_path / "result.png").is_file()
 
 
-def test_interrupted_run_removes_initial_checkpoint(job, tmp_path, monkeypatch):
-    monkeypatch.setattr(cli, "load_model", tiny_model)
+def test_interrupted_run_removes_initial_checkpoint(job, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
 
     def interrupt(_steps):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(core, "tqdm", interrupt)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(SystemExit) as exit_info:
         cli.cli([*job, "--size", "32", "--save-every", "1"])
+    assert exit_info.value.code == 130
+    assert "interrupted" in capsys.readouterr().err
     assert not (tmp_path / "result.png.frames").exists()
 
 
@@ -176,7 +180,7 @@ def test_content_loss_reduces_error(optimizer_name):
 
 
 def test_multiresolution_warm_start_and_checkpoints(job, tmp_path, monkeypatch):
-    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
     original = core.stylize
     starts = []
     results = []
@@ -186,7 +190,7 @@ def test_multiresolution_warm_start_and_checkpoints(job, tmp_path, monkeypatch):
         results.append(original(content, style, model, **kwargs))
         return results[-1]
 
-    monkeypatch.setattr(cli, "stylize", observe)
+    monkeypatch.setattr(pipeline, "stylize", observe)
     cli.cli(
         [
             *job,
@@ -309,16 +313,35 @@ def test_cached_weights_are_checked_before_loading(monkeypatch, tmp_path):
         torch, "load", lambda *_, **__: pytest.fail("loaded unchecked weights")
     )
     with pytest.raises(ValueError, match="checksum mismatch"):
-        cli.load_model()
+        pipeline.load_model()
+
+
+def test_legacy_load_rechecks_checkpoint_with_matching_stamp(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "checkpoints" / "vgg19-dcbb9e9d.pth"
+    checkpoint.parent.mkdir()
+    checkpoint.write_bytes(b"invalid checkpoint")
+    info = checkpoint.stat()
+    checkpoint.with_name(checkpoint.name + ".sha256ok").write_text(
+        f"{info.st_size} {info.st_mtime_ns} {vgg_model.VGG19_SHA256}"
+    )
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: tmp_path)
+
+    def load(_handle, *, map_location, weights_only):
+        assert weights_only, "loaded unchecked weights with unrestricted pickle"
+        raise pickle.UnpicklingError("checkpoint that is not in the zipfile format")
+
+    monkeypatch.setattr(torch, "load", load)
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        pipeline.load_model()
 
 
 @pytest.mark.parametrize(("extension", "width"), [("jpg", 65501), ("webp", 16384)])
 def test_encoder_limits(job, monkeypatch, capsys, extension, width):
     job[2] = str(Path(job[2]).with_suffix(f".{extension}"))
     monkeypatch.setattr(
-        cli, "load_image", lambda *_, **__: torch.zeros(1, 3, 16, width)
+        pipeline, "load_image", lambda *_, **__: torch.zeros(1, 3, 16, width)
     )
-    monkeypatch.setattr(cli, "load_model", lambda: pytest.fail("loaded model"))
+    monkeypatch.setattr(pipeline, "load_model", lambda: pytest.fail("loaded model"))
     with pytest.raises(SystemExit, match="2"):
         cli.cli([*job, "--size", "32"])
     assert "output sides must be at most" in capsys.readouterr().err
@@ -345,7 +368,7 @@ def test_divergence_is_reported(job, tmp_path, monkeypatch, capsys, optimizer):
             return image * float("nan")
 
     model = nn.Sequential(NaN(), *(nn.Identity() for _ in range(29)))
-    monkeypatch.setattr(cli, "load_model", lambda: model)
+    monkeypatch.setattr(pipeline, "load_model", lambda: model)
     with pytest.raises(SystemExit, match="2"):
         cli.cli(
             [
@@ -365,16 +388,40 @@ def test_divergence_is_reported(job, tmp_path, monkeypatch, capsys, optimizer):
     assert not (tmp_path / "result.png").exists()
 
 
-def test_oom_removes_partial_run(job, tmp_path, monkeypatch, capsys):
-    def fail(*_, frames, **__):
-        (frames / "step-000001.png").touch()
+def failing_second_stage(error):
+    calls = []
+
+    def fake(content, *_, frames, **__):
+        calls.append(1)
+        (frames / f"step-{len(calls):06d}.png").touch()
+        if len(calls) == 2:
+            raise error
+        return content
+
+    return fake
+
+
+def test_oom_in_later_stage_keeps_checkpoints(job, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(
+        pipeline, "stylize", failing_second_stage(torch.OutOfMemoryError("OOM"))
+    )
+    args = [*job, "--size", "64", "--coarse-size", "32", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(args)
+    assert "out of memory. Reduce --size" in capsys.readouterr().err
+    assert (tmp_path / "result.png.frames" / "step-000001.png").exists()
+
+
+def test_oom_without_progress_removes_frames(job, tmp_path, monkeypatch, capsys):
+    def fail(*_, **__):
         raise torch.OutOfMemoryError("simulated OOM")
 
-    monkeypatch.setattr(cli, "load_model", tiny_model)
-    monkeypatch.setattr(cli, "stylize", fail)
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "stylize", fail)
     with pytest.raises(SystemExit, match="2"):
         cli.cli([*job, "--size", "32", "--save-every", "1"])
-    assert "out of memory. Reduce --size" in capsys.readouterr().err
+    assert "Checkpoints saved" not in capsys.readouterr().err
     assert not (tmp_path / "result.png.frames").exists()
 
 
@@ -383,7 +430,7 @@ def test_preserve_color_exports_content_chroma(job, tmp_path, monkeypatch, stage
     style = tmp_path / "style.png"
     Image.new("RGB", (64, 64), (235, 220, 190)).save(style)
     job[1] = str(style)
-    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
     cli.cli(
         [
             *job,
@@ -450,7 +497,7 @@ def test_gif_drops_checkpoint_metadata(tmp_path):
 def test_transfer_matches_cli(job, tmp_path, monkeypatch, capsys):
     from stylecraft import transfer
 
-    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
     output = tmp_path / "api.png"
     assert (
         transfer(
@@ -608,18 +655,36 @@ def test_benchmark_report_compares_outputs(tmp_path, monkeypatch, capsys):
     assert "<td>1.250<td>123.5" in dashboard
 
 
-def test_backend_error_removes_partial_run(job, tmp_path, monkeypatch, capsys):
-    def fail(*_, frames, **__):
-        (frames / "step-000001.png").touch()
-        raise RuntimeError("simulated backend failure")
+def test_backend_error_in_later_stage_keeps_checkpoints(
+    job, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(
+        pipeline,
+        "stylize",
+        failing_second_stage(RuntimeError("CUDA error: simulated failure")),
+    )
+    args = [*job, "--size", "64", "--coarse-size", "32", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(args)
+    message = capsys.readouterr().err
+    assert "cpu backend error: CUDA error: simulated failure" in message
+    assert "Try --device cpu" not in message
+    assert f"Checkpoints saved in {tmp_path / 'result.png.frames'}" in message
+    assert (tmp_path / "result.png.frames" / "step-000001.png").exists()
 
-    monkeypatch.setattr(cli, "load_model", tiny_model)
-    monkeypatch.setattr(cli, "stylize", fail)
+
+def test_backend_error_without_progress_removes_frames(
+    job, tmp_path, monkeypatch, capsys
+):
+    def fail(*_, **__):
+        raise RuntimeError("MPS backend simulated failure")
+
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "stylize", fail)
     with pytest.raises(SystemExit, match="2"):
         cli.cli([*job, "--size", "32", "--save-every", "1"])
-    message = capsys.readouterr().err
-    assert "cpu backend error: simulated backend failure" in message
-    assert "Try --device cpu" not in message
+    assert "cpu backend error: MPS backend simulated failure" in capsys.readouterr().err
     assert not (tmp_path / "result.png.frames").exists()
 
 
@@ -627,7 +692,7 @@ def test_decoder_error_keeps_its_message(job, monkeypatch, capsys):
     def fail(*_, **__):
         raise RuntimeError("decoder failure")
 
-    monkeypatch.setattr(cli, "load_image", fail)
+    monkeypatch.setattr(pipeline, "load_image", fail)
     with pytest.raises(SystemExit, match="2"):
         cli.cli(job)
     assert capsys.readouterr().err.endswith("error: decoder failure\n")
@@ -664,11 +729,11 @@ def test_late_divergence_preserves_checkpoints(job, tmp_path, monkeypatch):
             raise ValueError("optimization diverged")
         return core.stylize(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "load_model", tiny_model)
-    monkeypatch.setattr(cli, "stylize", fail_second_stage)
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "stylize", fail_second_stage)
     frames = tmp_path / "result.png.frames"
     with pytest.raises(ValueError, match="Checkpoints saved in") as error:
-        cli.transfer(
+        pipeline.transfer(
             *job[:3], device="cpu", size=64, coarse_sizes=(32,), steps=1, save_every=1
         )
     assert str(frames) in str(error.value)
@@ -959,3 +1024,158 @@ def test_benchmark_repeated_trials_report_median_and_interval(
     assert run["seconds"] == 3.5
     report.main([str(path)])
     assert "3.500<br>6 trials<br>≥95% CI [1.000, 6.000]" in capsys.readouterr().out
+
+
+def test_seeded_noise_uses_cpu_generator(monkeypatch):
+    devices = []
+    real = torch.Generator
+
+    def spy(device="cpu"):
+        devices.append(str(device))
+        return real(device)
+
+    monkeypatch.setattr(core.torch, "Generator", spy)
+    content = torch.zeros(1, 3, 8, 8)
+    runs = [
+        core.stylize(
+            content,
+            content,
+            tiny_model(),
+            steps=1,
+            init="noise",
+            seed=7,
+            progress=False,
+        )
+        for _ in range(2)
+    ]
+    torch.testing.assert_close(runs[0], runs[1])
+    assert devices == ["cpu", "cpu"]
+
+
+def test_valid_checksum_is_stamped_and_not_rehashed(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "checkpoints" / "vgg19-dcbb9e9d.pth"
+    checkpoint.parent.mkdir()
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        vgg_model, "VGG19_SHA256", hashlib.sha256(b"weights").hexdigest()
+    )
+    state = vgg_model.models.vgg19(weights=None, init_weights=False).state_dict()
+    loaded = []
+    monkeypatch.setattr(torch, "load", lambda *_, **__: loaded.append(1) or state)
+    stamp = checkpoint.with_name(checkpoint.name + ".sha256ok")
+    calls = []
+    real = hashlib.sha256
+    monkeypatch.setattr(vgg_model.hashlib, "sha256", lambda: calls.append(1) or real())
+    vgg_model.load_model()
+    assert calls and stamp.exists()
+    calls.clear()
+    vgg_model.load_model()
+    assert not calls
+    assert len(loaded) == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"seed": -1}, {"seed": 2**64}, {"seed": True}, {"steps": True}],
+)
+def test_validate_optimization_rejects_bad_integers(options):
+    kwargs = {"steps": 1, "lr": None, "init": "noise", "optimizer_name": "adam"}
+    kwargs.update(options)
+    with pytest.raises(ValueError):
+        core.validate_optimization(
+            kwargs["steps"], None, "noise", "adam", (1, 1, 0), kwargs.get("seed")
+        )
+
+
+def test_transfer_rejects_float_size(job):
+    with pytest.raises(ValueError, match="--size"):
+        pipeline.transfer(job[0], job[1], job[2], size=512.0, device="cpu")
+
+
+def test_non_device_runtime_error_is_not_labelled_backend(
+    job, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(
+        pipeline, "stylize", failing_second_stage(RuntimeError("shape mismatch"))
+    )
+    args = [*job, "--size", "64", "--coarse-size", "32", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(args)
+    message = capsys.readouterr().err
+    assert "shape mismatch" in message and "backend error" not in message
+    assert f"Checkpoints saved in {tmp_path / 'result.png.frames'}" in message
+
+
+def test_inf_loss_on_line_search_trial_point_is_not_divergence():
+    class InfOnce(nn.Module):
+        calls = 0
+
+        def forward(self, image):
+            InfOnce.calls += 1
+            out = image * 1.0
+            if InfOnce.calls == 4:  # first line-search trial after the reference passes
+                out = out.abs() * 1e30  # squares overflow to inf, not NaN
+            return out
+
+    model = nn.Sequential(InfOnce(), *(nn.Identity() for _ in range(29)))
+    content = torch.rand(1, 3, 8, 8)
+    style = torch.rand(1, 3, 8, 8)
+    result = core.stylize(
+        content, style, model, steps=2, optimizer_name="lbfgs", progress=False
+    )
+    assert torch.isfinite(result).all()
+
+
+def test_save_failure_writes_recovery_png(job, tmp_path, monkeypatch, capsys):
+    real_save = pipeline.save_image
+
+    def flaky(image, path):
+        if Path(path).name == "result.png":
+            raise OSError("disk full")
+        return real_save(image, path)
+
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "save_image", flaky)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32", "--steps", "1"])
+    recovered = tmp_path / "result.recovered.png"
+    assert f"Result saved to {recovered}" in capsys.readouterr().err
+    assert recovered.is_file() and not (tmp_path / "result.png").exists()
+
+
+@pytest.mark.parametrize(
+    "options", [{"save_every": 2.5}, {"coarse_sizes": (32.0,), "size": 64}]
+)
+def test_transfer_rejects_non_integer_intervals_and_sizes(job, options):
+    with pytest.raises(ValueError, match="integer"):
+        pipeline.transfer(*job[:3], device="cpu", **options)
+
+
+def test_mps_oom_runtime_error_gets_reduce_size_hint(job, monkeypatch, capsys):
+    def fail(*_, **__):
+        raise RuntimeError("MPS backend out of memory (MPS allocated: 8 GiB)")
+
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "stylize", fail)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32"])
+    assert "out of memory. Reduce --size" in capsys.readouterr().err
+
+
+def test_regression_check_ignores_reference_without_protocol_fields(
+    benchmark_submission, monkeypatch, capsys
+):
+    import json
+
+    report, path, metadata = benchmark_submission
+    monkeypatch.chdir(path.parent.parent)
+    bare = {k: v for k, v in metadata.items() if k not in report.PROTOCOL_FIELDS}
+    path.write_text(json.dumps(bare), encoding="utf-8")
+    candidate = path.with_name("aaa-candidate.json")
+    candidate.write_text(
+        json.dumps(metadata | {"commit": "b" * 40, "seconds": 9.0}), encoding="utf-8"
+    )
+    report.main([str(path), str(candidate), "--check-regressions"])
+    assert "≥10% slower" not in capsys.readouterr().out

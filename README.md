@@ -55,7 +55,7 @@ The first run downloads the ImageNet VGG-19 weights (about 548 MB). StyleCraft v
 - For a stronger style, increase `--style-weight` or decrease `--content-weight`. Their defaults are `1000000` and `1`. Adam uses `--lr 0.02` and `--steps 300` by default. `--iters` is an alias for `--steps`.
 - To change the texture scale, adjust `--style-scale`. The content short side defaults to `--size 512`. The style short side defaults to half that size. Both resizes preserve aspect ratio.
 - Use `--preserve-color` to transfer luminance texture while keeping the content image’s colors. For example, run `stylecraft content.jpg style.jpg result.png --preserve-color`.
-- Use `--init noise --seed 7` to repeat the noise initialization. The default starts from the content image.
+- Use `--init noise --seed 7` to repeat the noise initialization; the seeded noise is generated on the CPU, so it matches on CUDA, MPS and CPU. Ctrl-C exits with status 130. The default starts from the content image.
 
 Each resized short side must be 16–1024 px. The maximum depends on aspect ratio because the resized image must also fit within 1,048,576 pixels. A square can use 1024 px, while a 4:3 image can use up to 887 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data and 16 million pixels before resize.
 
@@ -110,7 +110,7 @@ transfer(
 )
 ```
 
-For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_image` from `stylecraft`. Adam defaults to a learning rate of 0.02 and L-BFGS to 1.0 in both the CLI and Python API. Use `--quiet` in the CLI or `progress=False` in `stylize()` to suppress the progress bar. `transfer()` is quiet by default.
+For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_image` from `stylecraft`. Adam defaults to a learning rate of 0.02 and L-BFGS to 1.0 in both the CLI and Python API. Use `--quiet` in the CLI or `progress=False` in `stylize()` to suppress the progress bar. `transfer()` is quiet by default. `stylize()` switches the model you pass to eval mode and freezes its parameters in place; pass a `copy.deepcopy` if you share it with training code.
 
 ## Backend benchmark
 
@@ -139,7 +139,7 @@ python -m ruff format --check .
 python -m pip wheel --no-deps .
 ```
 
-GitHub Actions builds and installs the wheel, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
+GitHub Actions builds and installs the wheel, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19. A separate `real-vgg` job downloads the real weights and runs Adam, and L-BFGS with coarse-to-fine and `--preserve-color`; the release workflow requires it to pass before publishing.
 
 ## Releasing
 
