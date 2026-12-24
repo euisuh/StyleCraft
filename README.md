@@ -55,7 +55,7 @@ The first run downloads the ImageNet VGG-19 weights (about 548 MB). StyleCraft v
 - For a stronger style, increase `--style-weight` or decrease `--content-weight`. Their defaults are `1000000` and `1`. Adam uses `--lr 0.02` and `--steps 300` by default. `--iters` is an alias for `--steps`.
 - To change the texture scale, adjust `--style-scale`. The content short side defaults to `--size 512`. The style short side defaults to half that size. Both resizes preserve aspect ratio.
 - Use `--preserve-color` to transfer luminance texture while keeping the content image’s colors. For example, run `stylecraft content.jpg style.jpg result.png --preserve-color`.
-- Use `--init noise --seed 7` to repeat the noise initialization. The default starts from the content image.
+- Use `--init noise --seed 7` to repeat the noise initialization; the seeded noise is generated on the CPU, so it matches on CUDA, MPS and CPU. Ctrl-C exits with status 130. The default starts from the content image.
 
 Each resized short side must be 16–1024 px. The maximum depends on aspect ratio because the resized image must also fit within 1,048,576 pixels. A square can use 1024 px, while a 4:3 image can use up to 887 px. Style inputs need at least 64 px on each side. Each input is limited to 80 MiB of encoded data and 16 million pixels before resize.
 

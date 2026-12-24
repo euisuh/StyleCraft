@@ -1,4 +1,5 @@
 import hashlib
+import os
 from pathlib import Path
 
 import torch
@@ -13,15 +14,27 @@ def load_model():
     if not checkpoint.exists():
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
         torch.hub.download_url_to_file(url, str(checkpoint), hash_prefix=VGG19_SHA256)
+    stamp = checkpoint.with_name(checkpoint.name + ".sha256ok")
     with checkpoint.open("rb") as handle:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-        if digest.hexdigest() != VGG19_SHA256:
-            raise ValueError(
-                f"VGG-19 checksum mismatch. Remove {checkpoint} and retry."
-            )
-        handle.seek(0)
+        info = os.fstat(handle.fileno())
+        expected = f"{info.st_size} {info.st_mtime_ns} {VGG19_SHA256}"
+        try:
+            stamped = stamp.read_text() == expected
+        except OSError:
+            stamped = False
+        if not stamped:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            if digest.hexdigest() != VGG19_SHA256:
+                raise ValueError(
+                    f"VGG-19 checksum mismatch. Remove {checkpoint} and retry."
+                )
+            try:
+                stamp.write_text(expected)
+            except OSError:
+                pass  # read-only cache: just rehash next run
+            handle.seek(0)
         state = torch.load(handle, map_location="cpu", weights_only=True)
 
     model = models.vgg19(weights=None, init_weights=False).features

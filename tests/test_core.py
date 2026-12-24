@@ -5,7 +5,7 @@ import torch
 from PIL import Image
 from torch import nn
 
-from stylecraft import cli, core
+from stylecraft import cli, core, pipeline
 from stylecraft.gif import cli as gif_cli
 from stylecraft.images import (
     load_image,
@@ -75,7 +75,7 @@ def test_two_steps_reduce_loss_without_model_gradients():
 
 def test_cpu_cli_and_progress_gif(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(cli, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
     output = tmp_path / "out.png"
     assets = Path(__file__).resolve().parents[1] / "assets"
     inputs = [str(assets / name) for name in ("blue-marble.jpeg", "starry-night.jpeg")]
@@ -145,7 +145,7 @@ def test_cli_rejects_invalid_jobs_before_loading_model(
     ]:
         Image.new("1", size).save(tmp_path / name)
     monkeypatch.setattr(
-        cli, "load_model", lambda: pytest.fail("loaded model before validation")
+        pipeline, "load_model", lambda: pytest.fail("loaded model before validation")
     )
     with pytest.raises(SystemExit) as exc:
         cli.cli([str(tmp_path / name) for name in (content, style, output)])

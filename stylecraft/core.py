@@ -99,12 +99,9 @@ def stylize(
         target = initial.detach().clone()
     elif init == "noise":
         if seed is not None:
-            # MPS has no per-run generator, so generate seeded noise on CPU.
-            noise_device = "cpu" if target.device.type == "mps" else target.device
-            generator = torch.Generator(device=noise_device).manual_seed(seed)
-            target = torch.rand(
-                target.shape, device=noise_device, generator=generator
-            ).to(target)
+            # CPU generator on every backend so a seed gives the same noise everywhere.
+            generator = torch.Generator("cpu").manual_seed(seed)
+            target = torch.rand(target.shape, generator=generator).to(target)
         else:
             target.uniform_()
         target = NORMALIZE(target)
