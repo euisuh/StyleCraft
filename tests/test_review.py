@@ -368,16 +368,40 @@ def test_divergence_is_reported(job, tmp_path, monkeypatch, capsys, optimizer):
     assert not (tmp_path / "result.png").exists()
 
 
-def test_oom_removes_partial_run(job, tmp_path, monkeypatch, capsys):
-    def fail(*_, frames, **__):
-        (frames / "step-000001.png").touch()
+def failing_second_stage(error):
+    calls = []
+
+    def fake(content, *_, frames, **__):
+        calls.append(1)
+        (frames / f"step-{len(calls):06d}.png").touch()
+        if len(calls) == 2:
+            raise error
+        return content
+
+    return fake
+
+
+def test_oom_in_later_stage_keeps_checkpoints(job, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(
+        pipeline, "stylize", failing_second_stage(torch.OutOfMemoryError("OOM"))
+    )
+    args = [*job, "--size", "64", "--coarse-size", "32", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(args)
+    assert "out of memory. Reduce --size" in capsys.readouterr().err
+    assert (tmp_path / "result.png.frames" / "step-000001.png").exists()
+
+
+def test_oom_without_progress_removes_frames(job, tmp_path, monkeypatch, capsys):
+    def fail(*_, **__):
         raise torch.OutOfMemoryError("simulated OOM")
 
     monkeypatch.setattr(pipeline, "load_model", tiny_model)
     monkeypatch.setattr(pipeline, "stylize", fail)
     with pytest.raises(SystemExit, match="2"):
         cli.cli([*job, "--size", "32", "--save-every", "1"])
-    assert "out of memory. Reduce --size" in capsys.readouterr().err
+    assert "Checkpoints saved" not in capsys.readouterr().err
     assert not (tmp_path / "result.png.frames").exists()
 
 
@@ -611,18 +635,34 @@ def test_benchmark_report_compares_outputs(tmp_path, monkeypatch, capsys):
     assert "<td>1.250<td>123.5" in dashboard
 
 
-def test_backend_error_removes_partial_run(job, tmp_path, monkeypatch, capsys):
-    def fail(*_, frames, **__):
-        (frames / "step-000001.png").touch()
+def test_backend_error_in_later_stage_keeps_checkpoints(
+    job, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(
+        pipeline, "stylize", failing_second_stage(RuntimeError("simulated failure"))
+    )
+    args = [*job, "--size", "64", "--coarse-size", "32", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(args)
+    message = capsys.readouterr().err
+    assert "cpu backend error: simulated failure" in message
+    assert "Try --device cpu" not in message
+    assert f"Checkpoints saved in {tmp_path / 'result.png.frames'}" in message
+    assert (tmp_path / "result.png.frames" / "step-000001.png").exists()
+
+
+def test_backend_error_without_progress_removes_frames(
+    job, tmp_path, monkeypatch, capsys
+):
+    def fail(*_, **__):
         raise RuntimeError("simulated backend failure")
 
     monkeypatch.setattr(pipeline, "load_model", tiny_model)
     monkeypatch.setattr(pipeline, "stylize", fail)
     with pytest.raises(SystemExit, match="2"):
         cli.cli([*job, "--size", "32", "--save-every", "1"])
-    message = capsys.readouterr().err
-    assert "cpu backend error: simulated backend failure" in message
-    assert "Try --device cpu" not in message
+    assert "cpu backend error: simulated backend failure" in capsys.readouterr().err
     assert not (tmp_path / "result.png.frames").exists()
 
 
@@ -1011,3 +1051,21 @@ def test_valid_checksum_is_stamped_and_not_rehashed(monkeypatch, tmp_path):
     vgg_model.load_model()
     assert not calls
     assert len(loaded) == 2
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"seed": -1}, {"seed": 2**64}, {"seed": True}, {"steps": True}],
+)
+def test_validate_optimization_rejects_bad_integers(options):
+    kwargs = {"steps": 1, "lr": None, "init": "noise", "optimizer_name": "adam"}
+    kwargs.update(options)
+    with pytest.raises(ValueError):
+        core.validate_optimization(
+            kwargs["steps"], None, "noise", "adam", (1, 1, 0), kwargs.get("seed")
+        )
+
+
+def test_transfer_rejects_float_size(job):
+    with pytest.raises(ValueError, match="--size"):
+        pipeline.transfer(job[0], job[1], job[2], size=512.0, device="cpu")

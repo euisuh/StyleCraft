@@ -110,7 +110,7 @@ transfer(
 )
 ```
 
-For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_image` from `stylecraft`. Adam defaults to a learning rate of 0.02 and L-BFGS to 1.0 in both the CLI and Python API. Use `--quiet` in the CLI or `progress=False` in `stylize()` to suppress the progress bar. `transfer()` is quiet by default.
+For tensor workflows, import `load_model`, `load_image`, `stylize`, and `save_image` from `stylecraft`. Adam defaults to a learning rate of 0.02 and L-BFGS to 1.0 in both the CLI and Python API. Use `--quiet` in the CLI or `progress=False` in `stylize()` to suppress the progress bar. `transfer()` is quiet by default. `stylize()` switches the model you pass to eval mode and freezes its parameters in place; pass a `copy.deepcopy` if you share it with training code.
 
 ## Backend benchmark
 

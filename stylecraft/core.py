@@ -28,13 +28,15 @@ def gram_matrix(tensor):
     return (flat @ flat.T) / (channels * height * width)
 
 
-def validate_optimization(steps, lr, init, optimizer_name, weights):
+def validate_optimization(steps, lr, init, optimizer_name, weights, seed=None):
     if init not in ("content", "noise"):
         raise ValueError("init must be content or noise")
     if optimizer_name not in ("adam", "lbfgs"):
         raise ValueError("optimizer_name must be adam or lbfgs")
-    if not isinstance(steps, int) or steps < 1:
+    if type(steps) is not int or steps < 1:
         raise ValueError("--steps must be a positive integer")
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
+        raise ValueError("--seed must be between 0 and 2**64 - 1")
     if lr is not None and not 0 < lr <= torch.finfo(torch.float32).max:
         raise ValueError("--lr must be finite, positive, and fit in float32")
     if any(not math.isfinite(weight) or weight < 0 for weight in weights):
@@ -61,8 +63,18 @@ def stylize(
     preserve_color=False,
     progress=True,
 ):
+    """Optimize an image toward content and style.
+
+    Puts ``model`` in eval mode and freezes its parameters (``requires_grad=False``)
+    in place. Pass a copy if the model is shared with training code.
+    """
     validate_optimization(
-        steps, lr, init, optimizer_name, (content_weight, style_weight, tv_weight)
+        steps,
+        lr,
+        init,
+        optimizer_name,
+        (content_weight, style_weight, tv_weight),
+        seed,
     )
     if (
         content.shape[0] != 1

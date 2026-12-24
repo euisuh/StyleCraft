@@ -1,5 +1,4 @@
 import math
-import shutil
 from pathlib import Path
 
 import torch
@@ -21,6 +20,26 @@ def resize_short_side(tensor, size):
         align_corners=False,
         antialias=size < short,
     )
+
+
+def _cleanup_frames(frames):
+    """Remove the checkpoint directory if it holds no progress; return True if kept."""
+    if frames is None or not frames.is_dir():
+        return False
+    try:
+        files = list(frames.iterdir())
+        initial_frame = frames / "step-000000.png"
+        if files and files != [initial_frame]:
+            return True
+        initial_frame.unlink(missing_ok=True)
+        frames.rmdir()
+    except OSError:
+        return frames.is_dir()
+    return False
+
+
+def _kept_note(frames):
+    return f" Checkpoints saved in {frames}." if frames and frames.is_dir() else ""
 
 
 def transfer(
@@ -46,11 +65,20 @@ def transfer(
 ):
     """Stylize two image files and return the path to the saved result."""
     validate_optimization(
-        steps, lr, init, optimizer_name, (content_weight, style_weight, tv_weight)
+        steps,
+        lr,
+        init,
+        optimizer_name,
+        (content_weight, style_weight, tv_weight),
+        seed,
     )
     if save_every is not None and save_every < 1:
         raise ValueError("--save-every must be positive")
-    if not 16 <= size <= 1024 or not math.isfinite(style_scale):
+    if (
+        type(size) is not int
+        or not 16 <= size <= 1024
+        or not math.isfinite(style_scale)
+    ):
         raise ValueError("--size must be 16–1024 and --style-scale must be finite")
     sizes = [*coarse_sizes, size]
     if min(sizes) < 16 or sizes != sorted(set(sizes)):
@@ -60,8 +88,6 @@ def transfer(
     style_size = size * style_scale
     if not 16 <= sizes[0] * style_scale or style_size > 1024:
         raise ValueError("--size times --style-scale must be 16–1024")
-    if seed is not None and not 0 <= seed < 2**64:
-        raise ValueError("--seed must be between 0 and 2**64 - 1")
     if seed is not None and init != "noise":
         raise ValueError("--seed requires --init noise")
 
@@ -132,26 +158,10 @@ def transfer(
                     preserve_color=preserve_color,
                     progress=progress,
                 )
-        except RuntimeError:
-            if frames is not None:
-                shutil.rmtree(frames, ignore_errors=True)
-            raise
-        except OSError:
-            raise
         except BaseException as error:
-            if frames is not None:
-                try:
-                    files = list(frames.iterdir())
-                    initial_frame = frames / "step-000000.png"
-                    if not files or files == [initial_frame]:
-                        initial_frame.unlink(missing_ok=True)
-                        frames.rmdir()
-                except OSError:
-                    pass
-                if isinstance(error, ValueError) and frames.is_dir():
-                    raise ValueError(
-                        f"{error} Checkpoints saved in {frames}."
-                    ) from error
+            kept = _cleanup_frames(frames)
+            if isinstance(error, ValueError) and kept:
+                raise ValueError(f"{error} Checkpoints saved in {frames}.") from error
             raise
     except torch.OutOfMemoryError as error:
         hint = (
@@ -159,9 +169,11 @@ def transfer(
             if device == "cpu"
             else "Reduce --size or try --device cpu."
         )
-        raise RuntimeError(f"out of memory. {hint}") from error
+        raise RuntimeError(f"out of memory. {hint}{_kept_note(frames)}") from error
     except RuntimeError as error:
         hint = "" if device == "cpu" else " Try --device cpu."
-        raise RuntimeError(f"{device} backend error: {error}.{hint}") from error
+        raise RuntimeError(
+            f"{device} backend error: {error}.{hint}{_kept_note(frames)}"
+        ) from error
     save_image(target, output)
     return output
