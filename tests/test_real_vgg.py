@@ -78,7 +78,8 @@ def test_real_vgg_lbfgs_coarse_to_fine_preserve_color(tmp_path):
         got = core.get_features(gray, vgg)
         ref = core.get_features(style_gray, vgg)
         return sum(
-            (core.gram_matrix(got[k]) - core.gram_matrix(ref[k])).square().mean()
+            core.STYLE_WEIGHTS[k]
+            * (core.gram_matrix(got[k]) - core.gram_matrix(ref[k])).square().mean()
             for k in ref
         )
 
