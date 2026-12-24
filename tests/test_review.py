@@ -1,5 +1,6 @@
 import hashlib
 import os
+import pickle
 import stat
 from pathlib import Path
 
@@ -311,6 +312,25 @@ def test_cached_weights_are_checked_before_loading(monkeypatch, tmp_path):
     monkeypatch.setattr(
         torch, "load", lambda *_, **__: pytest.fail("loaded unchecked weights")
     )
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        pipeline.load_model()
+
+
+def test_legacy_load_rechecks_checkpoint_with_matching_stamp(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "checkpoints" / "vgg19-dcbb9e9d.pth"
+    checkpoint.parent.mkdir()
+    checkpoint.write_bytes(b"invalid checkpoint")
+    info = checkpoint.stat()
+    checkpoint.with_name(checkpoint.name + ".sha256ok").write_text(
+        f"{info.st_size} {info.st_mtime_ns} {vgg_model.VGG19_SHA256}"
+    )
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: tmp_path)
+
+    def load(_handle, *, map_location, weights_only):
+        assert weights_only, "loaded unchecked weights with unrestricted pickle"
+        raise pickle.UnpicklingError("checkpoint that is not in the zipfile format")
+
+    monkeypatch.setattr(torch, "load", load)
     with pytest.raises(ValueError, match="checksum mismatch"):
         pipeline.load_model()
 
