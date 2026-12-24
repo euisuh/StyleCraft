@@ -139,7 +139,7 @@ python -m ruff format --check .
 python -m pip wheel --no-deps .
 ```
 
-GitHub Actions builds and installs the wheel, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19.
+GitHub Actions builds and installs the wheel, checks the installed commands and runs package tests outside the checkout, and checks lint and formatting. Tests run offline with a small model and a randomly initialized VGG-19. A separate `real-vgg` job downloads the real weights and runs Adam, and L-BFGS with coarse-to-fine and `--preserve-color`; the release workflow requires it to pass before publishing.
 
 ## Releasing
 

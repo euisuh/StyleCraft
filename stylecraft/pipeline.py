@@ -1,4 +1,5 @@
 import math
+import re
 from pathlib import Path
 
 import torch
@@ -6,6 +7,9 @@ import torch
 from .core import stylize, validate_optimization
 from .images import OUTPUT_FORMATS, load_image, save_image, validate_output_size
 from .model import load_model, resolve_device
+
+# Messages from GPU backends (OOM is handled separately); anything else is not a device fault.
+_DEVICE_ERROR = re.compile(r"\b(cuda|cudnn|cublas|mps|hip|xpu|nccl)\b", re.IGNORECASE)
 
 
 def resize_short_side(tensor, size):
@@ -171,9 +175,26 @@ def transfer(
         )
         raise RuntimeError(f"out of memory. {hint}{_kept_note(frames)}") from error
     except RuntimeError as error:
+        if not _DEVICE_ERROR.search(str(error)):
+            if note := _kept_note(frames):
+                raise RuntimeError(f"{error}.{note}") from error
+            raise
         hint = "" if device == "cpu" else " Try --device cpu."
         raise RuntimeError(
             f"{device} backend error: {error}.{hint}{_kept_note(frames)}"
         ) from error
-    save_image(target, output)
+    try:
+        save_image(target, output)
+    except OSError as error:
+        directory = frames if frames is not None and frames.is_dir() else output.parent
+        fallback = directory / f"{output.stem}.recovered.png"
+        try:
+            save_image(target, fallback)
+        except (OSError, ValueError) as fallback_error:
+            raise OSError(
+                f"could not save {output} ({error}) or {fallback} ({fallback_error})"
+            ) from error
+        raise OSError(
+            f"could not save {output} ({error}). Result saved to {fallback}."
+        ) from error
     return output

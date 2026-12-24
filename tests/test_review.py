@@ -640,13 +640,15 @@ def test_backend_error_in_later_stage_keeps_checkpoints(
 ):
     monkeypatch.setattr(pipeline, "load_model", tiny_model)
     monkeypatch.setattr(
-        pipeline, "stylize", failing_second_stage(RuntimeError("simulated failure"))
+        pipeline,
+        "stylize",
+        failing_second_stage(RuntimeError("CUDA error: simulated failure")),
     )
     args = [*job, "--size", "64", "--coarse-size", "32", "--save-every", "1"]
     with pytest.raises(SystemExit, match="2"):
         cli.cli(args)
     message = capsys.readouterr().err
-    assert "cpu backend error: simulated failure" in message
+    assert "cpu backend error: CUDA error: simulated failure" in message
     assert "Try --device cpu" not in message
     assert f"Checkpoints saved in {tmp_path / 'result.png.frames'}" in message
     assert (tmp_path / "result.png.frames" / "step-000001.png").exists()
@@ -656,13 +658,13 @@ def test_backend_error_without_progress_removes_frames(
     job, tmp_path, monkeypatch, capsys
 ):
     def fail(*_, **__):
-        raise RuntimeError("simulated backend failure")
+        raise RuntimeError("MPS backend simulated failure")
 
     monkeypatch.setattr(pipeline, "load_model", tiny_model)
     monkeypatch.setattr(pipeline, "stylize", fail)
     with pytest.raises(SystemExit, match="2"):
         cli.cli([*job, "--size", "32", "--save-every", "1"])
-    assert "cpu backend error: simulated backend failure" in capsys.readouterr().err
+    assert "cpu backend error: MPS backend simulated failure" in capsys.readouterr().err
     assert not (tmp_path / "result.png.frames").exists()
 
 
@@ -1069,3 +1071,55 @@ def test_validate_optimization_rejects_bad_integers(options):
 def test_transfer_rejects_float_size(job):
     with pytest.raises(ValueError, match="--size"):
         pipeline.transfer(job[0], job[1], job[2], size=512.0, device="cpu")
+
+
+def test_non_device_runtime_error_is_not_labelled_backend(
+    job, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(
+        pipeline, "stylize", failing_second_stage(RuntimeError("shape mismatch"))
+    )
+    args = [*job, "--size", "64", "--coarse-size", "32", "--save-every", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli(args)
+    message = capsys.readouterr().err
+    assert "shape mismatch" in message and "backend error" not in message
+    assert f"Checkpoints saved in {tmp_path / 'result.png.frames'}" in message
+
+
+def test_inf_loss_on_line_search_trial_point_is_not_divergence():
+    class InfOnce(nn.Module):
+        calls = 0
+
+        def forward(self, image):
+            InfOnce.calls += 1
+            out = image * 1.0
+            if InfOnce.calls == 4:  # first line-search trial after the reference passes
+                out = out.abs() * 1e30  # squares overflow to inf, not NaN
+            return out
+
+    model = nn.Sequential(InfOnce(), *(nn.Identity() for _ in range(29)))
+    content = torch.rand(1, 3, 8, 8)
+    style = torch.rand(1, 3, 8, 8)
+    result = core.stylize(
+        content, style, model, steps=2, optimizer_name="lbfgs", progress=False
+    )
+    assert torch.isfinite(result).all()
+
+
+def test_save_failure_writes_recovery_png(job, tmp_path, monkeypatch, capsys):
+    real_save = pipeline.save_image
+
+    def flaky(image, path):
+        if Path(path).name == "result.png":
+            raise OSError("disk full")
+        return real_save(image, path)
+
+    monkeypatch.setattr(pipeline, "load_model", tiny_model)
+    monkeypatch.setattr(pipeline, "save_image", flaky)
+    with pytest.raises(SystemExit, match="2"):
+        cli.cli([*job, "--size", "32", "--steps", "1"])
+    recovered = tmp_path / "result.recovered.png"
+    assert f"Result saved to {recovered}" in capsys.readouterr().err
+    assert recovered.is_file() and not (tmp_path / "result.png").exists()

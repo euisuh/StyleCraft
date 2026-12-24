@@ -161,7 +161,9 @@ def stylize(
             loss = loss + tv_weight * (
                 rgb.diff(dim=-1).abs().mean() + rgb.diff(dim=-2).abs().mean()
             )
-        if not torch.isfinite(loss):
+        # Only NaN aborts here: L-BFGS line search probes trial points and may back
+        # off from an inf loss. The post-step check on `target` catches real divergence.
+        if torch.isnan(loss):
             raise ValueError(
                 f"optimization diverged at step {checkpoint}. Lower --lr or the loss weights."
             )
